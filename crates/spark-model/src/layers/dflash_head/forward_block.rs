@@ -353,17 +353,32 @@ impl BlockDiffusionDraftHead {
                     stream,
                 )?,
                 _ => {
-                    ops::w4a16_gemm(
-                        gpu,
-                        self.kernels.w4a16_gemm,
-                        norm_candidates,
-                        lm_head_nvfp4,
-                        self.scratch.logits,
-                        candidate_rows as u32,
-                        self.vocab_size as u32,
-                        h,
-                        stream,
-                    )?
+                    if let Some(ref lm_head_nvfp4_t) = self.lm_head_nvfp4_t {
+                        ops::w4a16_gemm_n128_strided(
+                            gpu,
+                            self.kernels.w4a16_gemm_t_strided,
+                            norm_candidates,
+                            lm_head_nvfp4_t,
+                            self.scratch.logits,
+                            candidate_rows as u32,
+                            self.vocab_size as u32,
+                            h,
+                            self.lm_head_nvfp4_t_stride as u32,
+                            stream,
+                        )?
+                    } else {
+                        ops::w4a16_gemm(
+                            gpu,
+                            self.kernels.w4a16_gemm,
+                            norm_candidates,
+                            lm_head_nvfp4,
+                            self.scratch.logits,
+                            candidate_rows as u32,
+                            self.vocab_size as u32,
+                            h,
+                            stream,
+                        )?
+                    }
                 }
             }
         } else {

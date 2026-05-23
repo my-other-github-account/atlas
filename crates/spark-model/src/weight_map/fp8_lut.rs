@@ -158,7 +158,30 @@ pub(crate) fn load_dense_ffn(
     stream: u64,
     config: &atlas_core::config::ModelConfig,
 ) -> Result<crate::layers::dense_ffn::DenseFfnWeights> {
-    use crate::layers::dense_ffn::DenseFfnWeights;
+    use crate::layers::dense_ffn::{DenseFfnWeights, DenseFfnWeightsTransposed};
+    let inter = if config.intermediate_size > 0 {
+        config.intermediate_size
+    } else {
+        config.moe_intermediate_size
+    };
+    let h = config.hidden_size;
+    let build_transposed = |gate: &QuantizedWeight,
+                            up: &QuantizedWeight,
+                            down: &QuantizedWeight|
+     -> Result<Option<DenseFfnWeightsTransposed>> {
+        if std::env::var("ATLAS_DFLASH_FFN_GEMM_N128")
+            .ok()
+            .as_deref()
+            != Some("1")
+        {
+            return Ok(None);
+        }
+        Ok(Some(DenseFfnWeightsTransposed {
+            gate_proj: gate.transpose_for_gemm(gpu, inter, h)?,
+            up_proj: up.transpose_for_gemm(gpu, inter, h)?,
+            down_proj: down.transpose_for_gemm(gpu, h, inter)?,
+        }))
+    };
     match variant {
         Nvfp4Variant::Fp8Dequanted => {
             // Dense FFN uses `intermediate_size` (the standard SwiGLU FFN width).
@@ -167,12 +190,6 @@ pub(crate) fn load_dense_ffn(
             // 0-byte allocation in `quantize_to_nvfp4`. Fall back to
             // `moe_intermediate_size` when it's set and `intermediate_size` is
             // not, to preserve compatibility with prior MoE-style configs.
-            let inter = if config.intermediate_size > 0 {
-                config.intermediate_size
-            } else {
-                config.moe_intermediate_size
-            };
-            let h = config.hidden_size;
             let gate = quantized_from_fp8(
                 store,
                 &format!("{prefix}.mlp.gate_proj"),
@@ -204,6 +221,7 @@ pub(crate) fn load_dense_ffn(
                 stream,
             )?;
             Ok(DenseFfnWeights {
+                transposed: build_transposed(&gate, &up, &down)?,
                 gate_proj: gate,
                 up_proj: up,
                 down_proj: down,
@@ -214,6 +232,7 @@ pub(crate) fn load_dense_ffn(
             let up = quantized_auto(store, &format!("{prefix}.mlp.up_proj"), gpu, variant)?;
             let down = quantized_auto(store, &format!("{prefix}.mlp.down_proj"), gpu, variant)?;
             Ok(DenseFfnWeights {
+                transposed: build_transposed(&gate, &up, &down)?,
                 gate_proj: gate,
                 up_proj: up,
                 down_proj: down,

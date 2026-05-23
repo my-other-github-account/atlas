@@ -172,6 +172,39 @@ pub fn w4a16_gemm_n128(
         .launch(stream)
 }
 
+/// W4A16 GEMM with transposed weight rows padded to `n_stride`.
+///
+/// Computes real output width `n`, but reads the transposed NVFP4 weight and
+/// scale matrices with `n_stride` as their row stride. This keeps cp.async
+/// source addresses aligned for vocab sizes that are not multiples of 16/128.
+#[allow(clippy::too_many_arguments)]
+pub fn w4a16_gemm_n128_strided(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    input: DevicePtr,
+    weight: &QuantizedWeight,
+    output: DevicePtr,
+    m: u32,
+    n: u32,
+    k: u32,
+    n_stride: u32,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernel)
+        .grid([div_ceil(n, 128), div_ceil(m, 64), 1])
+        .block([128, 1, 1])
+        .arg_ptr(input)
+        .arg_ptr(weight.weight)
+        .arg_ptr(weight.weight_scale)
+        .arg_f32(weight.weight_scale_2)
+        .arg_ptr(output)
+        .arg_u32(m)
+        .arg_u32(n)
+        .arg_u32(k)
+        .arg_u32(n_stride)
+        .launch(stream)
+}
+
 /// W4A16 GEMM v3: MiniMax-only shadow with K_STEP=64 (was 32 in v2).
 /// Halves K-iteration count; doubles per-iter MMA count. 1 CTA/SM
 /// (was 3 for v2) due to larger SMEM footprint.

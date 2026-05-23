@@ -59,6 +59,51 @@ pub fn prefill_attention(
         .launch(stream)
 }
 
+/// DFlash contiguous attention: γ query rows attend over `ctx + γ` K/V rows.
+///
+/// This is the non-paged counterpart of the DFlash paged dispatcher. The
+/// query pointer is the start of the γ noise rows; K/V point at the full
+/// `[ctx, noise]` buffer. `q_offset` is the logical position of query row 0
+/// inside that K/V sequence, used for sliding-window masking.
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_attention_qkv(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    q: DevicePtr,
+    k: DevicePtr,
+    v: DevicePtr,
+    output: DevicePtr,
+    q_len: u32,
+    kv_len: u32,
+    q_offset: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    inv_sqrt_d: f32,
+    causal: bool,
+    sliding_window: u32,
+    stream: u64,
+) -> Result<()> {
+    let br = if head_dim > 256 { 16u32 } else { 32u32 };
+    KernelLaunch::new(gpu, kernel)
+        .grid([num_q_heads, div_ceil(q_len, br), 1])
+        .block([128, 1, 1])
+        .arg_ptr(q)
+        .arg_ptr(k)
+        .arg_ptr(v)
+        .arg_ptr(output)
+        .arg_u32(q_len)
+        .arg_u32(kv_len)
+        .arg_u32(q_offset)
+        .arg_u32(num_q_heads)
+        .arg_u32(num_kv_heads)
+        .arg_u32(head_dim)
+        .arg_f32(inv_sqrt_d)
+        .arg_u32(if causal { 1 } else { 0 })
+        .arg_u32(sliding_window)
+        .launch(stream)
+}
+
 /// Contiguous prefill Flash Attention — BF16, BR=64 (256 threads).
 ///
 /// Larger tile size halves CTA count and causal KV iterations for long sequences.

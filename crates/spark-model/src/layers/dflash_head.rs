@@ -37,6 +37,7 @@ pub struct DflashKernels {
     pub dense_gemm: KernelHandle,
     pub w4a16_gemm: KernelHandle,
     pub w4a16_gemm_t: KernelHandle,
+    pub w4a16_gemm_t_strided: KernelHandle,
     pub w4a16_gemv_batch2: KernelHandle,
     pub w4a16_gemv_batch3: KernelHandle,
     pub rope_qwen3: KernelHandle,
@@ -232,6 +233,12 @@ pub struct BlockDiffusionDraftHead {
     /// candidates through the same projection as the verifier, otherwise
     /// acceptance compares BF16-drafter argmaxes against NVFP4-target argmaxes.
     pub lm_head_nvfp4: Option<QuantizedWeight>,
+    /// Optional transposed copy of the same target lm_head for coalesced
+    /// DFlash proposer vocab GEMM. The verifier keeps using the canonical
+    /// layout, so this is proposer-local only.
+    pub lm_head_nvfp4_t: Option<QuantizedWeight>,
+    /// Row stride for `lm_head_nvfp4_t`'s transposed `[K/2, N_STRIDE]` layout.
+    pub lm_head_nvfp4_t_stride: usize,
 
     // === Weights from the drafter checkpoint ===
     /// Hidden-norm applied to the projected target context before mixing

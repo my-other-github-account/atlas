@@ -129,6 +129,11 @@ impl BlockDiffusionDraftHead {
             dense_gemm: gpu.kernel("gemm", "dense_gemm_bf16")?,
             w4a16_gemm: gpu.kernel("w4a16", "w4a16_gemm")?,
             w4a16_gemm_t: crate::layers::try_kernel(gpu, "w4a16", "w4a16_gemm_t"),
+            w4a16_gemm_t_strided: crate::layers::try_kernel(
+                gpu,
+                "w4a16",
+                "w4a16_gemm_t_strided",
+            ),
             w4a16_gemv_batch2: gpu.kernel("w4a16_gemv", "w4a16_gemv_batch2")?,
             w4a16_gemv_batch3: gpu.kernel("w4a16_gemv", "w4a16_gemv_batch3")?,
             // The drafter checkpoint config is the source of truth for RoPE.
@@ -304,6 +309,45 @@ impl BlockDiffusionDraftHead {
         let yarn_inv_freq = gpu.alloc(inv_freq_bytes.len())?;
         gpu.copy_h2d(&inv_freq_bytes, yarn_inv_freq)?;
 
+        let use_lm_head_t =
+            std::env::var("ATLAS_DFLASH_LM_HEAD_T").ok().as_deref() == Some("1");
+        let lm_head_nvfp4_t_stride = if use_lm_head_t {
+            target_vocab_size.div_ceil(128) * 128
+        } else {
+            0
+        };
+        let lm_head_nvfp4_t = if use_lm_head_t {
+            match lm_head_nvfp4 {
+                Some(ref w) if kernels.w4a16_gemm_t_strided.0 != 0 => {
+                    tracing::info!(
+                        "DFlash proposer transposed lm_head enabled: building padded coalesced NVFP4 copy for w4a16_gemm_t_strided (vocab={} stride={})",
+                        target_vocab_size,
+                        lm_head_nvfp4_t_stride
+                    );
+                    Some(w.transpose_for_gemm_padded(
+                        gpu,
+                        target_vocab_size,
+                        target_hidden_size,
+                        lm_head_nvfp4_t_stride,
+                    )?)
+                }
+                Some(_) => {
+                    tracing::warn!(
+                        "ATLAS_DFLASH_LM_HEAD_T=1 requested but w4a16_gemm_t_strided is unavailable; using canonical lm_head layout"
+                    );
+                    None
+                }
+                None => {
+                    tracing::warn!(
+                        "ATLAS_DFLASH_LM_HEAD_T=1 requested but DFlash NVFP4 lm_head sharing is disabled; using BF16/canonical path"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let head = Self {
             num_layers,
             hidden_size,
@@ -325,6 +369,8 @@ impl BlockDiffusionDraftHead {
             embed_tokens_shared,
             lm_head_shared,
             lm_head_nvfp4,
+            lm_head_nvfp4_t,
+            lm_head_nvfp4_t_stride,
             hidden_norm: weights.hidden_norm,
             norm: weights.norm,
             fc: weights.fc,
