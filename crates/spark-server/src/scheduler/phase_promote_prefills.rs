@@ -52,8 +52,10 @@ pub(super) fn promote_completed_prefills(
             p.require_tool_call && p.grammar_state.is_none() && tool_call_start_token.is_some();
         let now = Instant::now();
         let cached_prompt_tok = p.seq.cached_prefix_tokens as u32;
-        let immediate_finish =
-            !spontaneous_think && (p.eos_tokens.contains(&first) || p.max_tokens <= 1);
+        let first_stop_suppressed =
+            p.eos_tokens.contains(&first) && token_target_pending(1, p.min_tokens);
+        let immediate_finish = !spontaneous_think
+            && ((p.eos_tokens.contains(&first) && !first_stop_suppressed) || p.max_tokens <= 1);
 
         let mut a = build_active_seq_from_prefill(
             p,

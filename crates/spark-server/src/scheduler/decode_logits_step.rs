@@ -239,6 +239,7 @@ pub fn process_decode_logits(
             if enable_loop_watchdog()
                 && a.grammar_state.is_none()
                 && !a.inside_tool_body
+                && loop_watchdog_allowed(a.output_tokens.len(), a.min_tokens)
                 && a.content_tokens >= CONTENT_LOOP_MIN_TOKENS
                 && a.content_tokens.is_multiple_of(CONTENT_LOOP_CHECK_STRIDE)
                 && detect_content_token_loop(&a.output_tokens)
@@ -372,7 +373,7 @@ pub fn process_decode_logits(
             .as_ref()
             .is_some_and(|gs| !gs.is_terminated());
         let legacy_suppresses_eos = a.require_tool_call;
-        let min_tokens_suppresses = a.output_tokens.len() < a.min_tokens;
+        let min_tokens_suppresses = token_target_pending(a.output_tokens.len(), a.min_tokens);
         // Suppress EOS during thinking: <|im_end|> inside <think> is spurious.
         // Only </think> (think_end_token) should end the thinking phase.
         let thinking_suppresses_eos = a.inside_thinking;
@@ -411,7 +412,20 @@ pub fn process_decode_logits(
         } else if a.eos_tokens.contains(&tok) && suppress_eos {
             // EOS suppressed: grammar not terminated or legacy tool call not yet seen.
             // Don't stop, don't stream the EOS — the model must keep generating.
-            // Don't add to output_tokens (EOS is discarded).
+            // Count EOS-like tokens that arrive before min_tokens is satisfied so
+            // fixed-length requests (`min_tokens == max_tokens`) can make forward
+            // progress and report exact usage.
+            if min_tokens_suppresses {
+                a.output_tokens.push(tok);
+            }
+            if a.remaining == 0 {
+                tracing::info!(
+                    "process_decode_logits: remaining=0 after suppressed EOS, output_tokens={}, thinking_tokens={}",
+                    a.output_tokens.len(),
+                    a.thinking_tokens
+                );
+                a.finished = true;
+            }
         } else {
             a.output_tokens.push(tok);
             // OPENCODE FIX: when the model spontaneously emits `<think>` even
@@ -494,6 +508,7 @@ pub fn process_decode_logits(
                 && !a.finished
                 && !a.inside_thinking
                 && !inside_tool_call
+                && loop_watchdog_allowed(a.output_tokens.len(), a.min_tokens)
                 && let Some((pattern_len, mis_a, mis_b)) = detect_fuzzy_repetition(&a.output_tokens)
             {
                 tracing::warn!(

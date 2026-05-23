@@ -27,6 +27,22 @@ pub fn emit_token(a: &mut ActiveSeq, tok: u32, logprobs: Option<crate::api::Toke
     if let Some(ims) = im_start_hard_stop()
         && tok == ims
     {
+        if token_target_pending(a.output_tokens.len(), a.min_tokens) {
+            a.output_tokens.push(tok);
+            if !a.inside_thinking {
+                a.remaining = a.remaining.saturating_sub(1);
+            }
+            tracing::debug!(
+                "<|im_start|> hard-stop suppressed until min_tokens (id={ims}, output_tokens={}, min_tokens={}, remaining={})",
+                a.output_tokens.len(),
+                a.min_tokens,
+                a.remaining
+            );
+            if a.remaining == 0 {
+                a.finished = true;
+            }
+            return;
+        }
         // Push the hard-stop token to output_tokens so lifecycle.rs reports
         // `finish_reason="stop"` (because `<|im_start|>` is registered in
         // `eos_tokens` at startup — see tokenizer_runtime.rs::im_start_id).
@@ -141,7 +157,7 @@ pub fn emit_token(a: &mut ActiveSeq, tok: u32, logprobs: Option<crate::api::Toke
         .as_ref()
         .is_some_and(|gs| !gs.is_terminated());
     let legacy_suppresses_eos = a.require_tool_call;
-    let min_tokens_suppresses = a.output_tokens.len() < a.min_tokens;
+    let min_tokens_suppresses = token_target_pending(a.output_tokens.len(), a.min_tokens);
     let suppress_eos = grammar_suppresses_eos || legacy_suppresses_eos || min_tokens_suppresses;
 
     if a.eos_tokens.contains(&tok) && !suppress_eos {
@@ -151,6 +167,9 @@ pub fn emit_token(a: &mut ActiveSeq, tok: u32, logprobs: Option<crate::api::Toke
     if a.eos_tokens.contains(&tok) && suppress_eos {
         // EOS suppressed: grammar not terminated, legacy tool call not yet seen,
         // or min_tokens not reached. Don't stop — let the model continue generating.
+        if a.remaining == 0 {
+            a.finished = true;
+        }
         return;
     }
     // OPENCODE FIX: see process_decode_logits — same gate. Suppress streaming

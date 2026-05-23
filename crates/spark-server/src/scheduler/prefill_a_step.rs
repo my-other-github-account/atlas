@@ -209,7 +209,11 @@ pub fn start_chunked_prefill(
 
         let now = Instant::now();
         let cached_prompt_tok = seq.cached_prefix_tokens as u32;
-        if !spontaneous_think && (eos_tokens.contains(&first) || max_tokens <= 1) {
+        let first_stop_suppressed =
+            eos_tokens.contains(&first) && token_target_pending(1, req_min_tokens);
+        if !spontaneous_think
+            && ((eos_tokens.contains(&first) && !first_stop_suppressed) || max_tokens <= 1)
+        {
             let mut a = ActiveSeq {
                 seq,
                 session_hash: req_session_hash,
