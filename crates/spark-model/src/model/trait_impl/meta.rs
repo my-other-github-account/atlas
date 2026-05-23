@@ -89,15 +89,35 @@ impl TransformerModel {
 
     pub(super) fn alloc_sequence_dispatch(&self) -> Result<SequenceState> {
         let slot = self.ssm_pool.claim_slot()?;
+        let release_claimed_slot = |stage: &str| {
+            tracing::error!("alloc_sequence: releasing SSM slot {slot} after {stage} failed");
+            let stream = self.gpu.default_stream();
+            if let Err(e) = self.ssm_pool.zero_slot(slot, self.gpu.as_ref(), stream) {
+                tracing::error!("alloc_sequence: ssm_pool.zero_slot({slot}) during cleanup: {e:#}");
+            }
+            if let Err(e) = self.gpu.synchronize(stream) {
+                tracing::error!(
+                    "alloc_sequence: gpu.synchronize after zero_slot({slot}) during cleanup: {e:#}"
+                );
+            }
+            self.ssm_pool.release_slot(slot);
+        };
+
         // Zero SSM state to prevent stale h_state/conv_state from prior
         // sequences corrupting the recurrent computation during prefill.
         // CRITICAL: use Atlas's own stream (not stream 0) because Atlas's stream
         // is CU_STREAM_NON_BLOCKING and does NOT synchronize with stream 0.
         // Using stream 0 would race with the subsequent prefill kernel.
         let stream = self.gpu.default_stream();
-        self.ssm_pool.zero_slot(slot, self.gpu.as_ref(), stream)?;
+        if let Err(e) = self.ssm_pool.zero_slot(slot, self.gpu.as_ref(), stream) {
+            release_claimed_slot("initial SSM zero");
+            return Err(e);
+        }
         // Ensure zero completes before any prefill kernels touch this slot.
-        self.gpu.synchronize(stream)?;
+        if let Err(e) = self.gpu.synchronize(stream) {
+            release_claimed_slot("initial SSM zero synchronize");
+            return Err(e);
+        }
         let has_mtp = self.proposer.is_some() || self.self_speculative;
 
         // Build layer states: SSM layers point into the pool (fixed addresses),
@@ -138,20 +158,38 @@ impl TransformerModel {
                 layer_states.push(Box::new(ssm_state));
                 ssm_layer_idx += 1;
             } else {
-                layer_states.push(layer.alloc_state(self.gpu.as_ref())?);
+                match layer.alloc_state(self.gpu.as_ref()) {
+                    Ok(state) => layer_states.push(state),
+                    Err(e) => {
+                        release_claimed_slot("layer state allocation");
+                        return Err(e);
+                    }
+                }
             }
         }
 
         // Zero SSM states for the new sequence.
         // Synchronous reset: memset + stream sync ensures zero is visible
         // before any subsequent kernel reads the state.
-        self.ssm_pool.reset_slot(slot, self.gpu.as_ref())?;
+        if let Err(e) = self.ssm_pool.reset_slot(slot, self.gpu.as_ref()) {
+            release_claimed_slot("SSM reset");
+            return Err(e);
+        }
         // Double-check: explicit sync to guarantee zero is complete
-        self.gpu.synchronize(self.gpu.default_stream())?;
+        if let Err(e) = self.gpu.synchronize(self.gpu.default_stream()) {
+            release_claimed_slot("SSM reset synchronize");
+            return Err(e);
+        }
 
         // Allocate MTP proposer state (owns its own KV cache block table)
         let proposer_state = match &self.proposer {
-            Some(p) => Some(p.alloc_state(self.gpu.as_ref())?),
+            Some(p) => match p.alloc_state(self.gpu.as_ref()) {
+                Ok(state) => Some(state),
+                Err(e) => {
+                    release_claimed_slot("proposer state allocation");
+                    return Err(e);
+                }
+            },
             None => None,
         };
 

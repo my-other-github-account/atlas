@@ -227,6 +227,61 @@ pub fn gdn_decode_wy4(
         .launch(stream)
 }
 
+/// WY-Chunkwise Gated Delta Rule for K=16 verification (DFlash block).
+/// Computes 16 H·k dot products in 1 pass over H, applies WY algebraic
+/// correction over 16 tokens (120 inter-token k-dot products), then
+/// applies 16 state updates in a second fused pass writing
+/// Hi_0..Hi_14 + final H.
+///
+/// `h_state_inter_base` points to a contiguous pool of (K-1)=15
+/// intermediate H states per (layer, slot). Each Hi_t is at
+/// `h_state_inter_base + t * inter_stride_floats` (per (b, vh) sub-region).
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_decode_wy16(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    h_state: DevicePtr,
+    query: DevicePtr,
+    key: DevicePtr,
+    value: DevicePtr,
+    gate: DevicePtr,
+    beta: DevicePtr,
+    output: DevicePtr,
+    h_state_inter_base: DevicePtr,
+    inter_stride_floats: u32,
+    batch_size: u32,
+    num_k_heads: u32,
+    num_v_heads: u32,
+    k_dim: u32,
+    v_dim: u32,
+    qk_stride: u32,
+    v_stride: u32,
+    gb_stride: u32,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernel)
+        .grid([num_v_heads, batch_size, 1])
+        .block([128, 1, 1])
+        .arg_ptr(h_state)
+        .arg_ptr(query)
+        .arg_ptr(key)
+        .arg_ptr(value)
+        .arg_ptr(gate)
+        .arg_ptr(beta)
+        .arg_ptr(output)
+        .arg_ptr(h_state_inter_base)
+        .arg_u32(inter_stride_floats)
+        .arg_u32(batch_size)
+        .arg_u32(num_k_heads)
+        .arg_u32(num_v_heads)
+        .arg_u32(k_dim)
+        .arg_u32(v_dim)
+        .arg_u32(qk_stride)
+        .arg_u32(v_stride)
+        .arg_u32(gb_stride)
+        .launch(stream)
+}
+
 /// WY-Chunkwise Gated Delta Rule for K=17 verification (DFlash γ+1).
 /// Computes 17 H·k dot products in 1 pass over H, applies WY algebraic
 /// correction over 17 tokens (136 inter-token k-dot products), then

@@ -56,21 +56,19 @@ pub fn build_model(
     // capture-layer indices from the drafter's `dflash_config.target_layer_ids`
     // so `TransformerModel::new` allocates the 5×hidden_size capture buffer.
     //
-    // HF `output_hidden_states[i]` semantics: index 0 = post-embedding,
-    // index k>=1 = post-layer-(k-1). The drafter's `target_layer_ids`
-    // are interpreted as HF `output_hidden_states` indices (so layer_id=1
-    // means post-layer-0). Atlas captures AFTER `layer.decode()` for the
-    // listed `dflash_capture_layers` index — to match HF semantics we
-    // subtract 1 from each id (clamped at 0). Set
-    // ATLAS_DFLASH_CAPTURE_LAYER_OFFSET=0 to disable this adjustment for
-    // a back-to-back A/B test.
+    // The z-lab DFlash reference selects
+    // `output_hidden_states[layer_id + 1]`: HF index 0 is embeddings and
+    // index `layer_id + 1` is the post-output of target layer `layer_id`.
+    // Atlas captures immediately after `layer.decode()` for the listed
+    // zero-based layer index, so the drafter's raw target_layer_ids map
+    // directly to Atlas layer indices.
     if let Some(ref args) = dflash_args
         && let Some(ref sub) = args.drafter_config.dflash_config
     {
         let offset: i64 = std::env::var("ATLAS_DFLASH_CAPTURE_LAYER_OFFSET")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(-1);
+            .unwrap_or(0);
         config.dflash_capture_layers = sub
             .target_layer_ids
             .iter()
@@ -347,7 +345,9 @@ pub fn build_model(
     // so this clones the device pointer cheaply.
     let target_embed_for_dflash = embed.weight;
     let target_lm_head_for_dflash = lm_head.weight;
+    let target_lm_head_nvfp4_for_dflash = lm_head_nvfp4;
     let target_hidden_for_dflash = config.hidden_size;
+    let target_vocab_for_dflash = config.vocab_size;
 
     let mut model = TransformerModel::new(
         config,
@@ -391,7 +391,9 @@ pub fn build_model(
                 weights,
                 target_embed_for_dflash,
                 target_lm_head_for_dflash,
+                target_lm_head_nvfp4_for_dflash,
                 target_hidden_for_dflash,
+                target_vocab_for_dflash,
                 args.gamma,
                 args.window_size,
                 model.gpu_backend(),

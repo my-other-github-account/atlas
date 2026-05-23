@@ -239,6 +239,14 @@ impl Model for TransformerModel {
     ) -> Result<Vec<u32>> {
         self.decode_verify_graphed_kgamma_dispatch(tokens, seq, _stream)
     }
+    fn append_staged_dflash_verify_context(
+        &self,
+        seq: &mut SequenceState,
+        k: usize,
+        _stream: u64,
+    ) -> Result<()> {
+        TransformerModel::append_staged_dflash_verify_context(self, seq, k, _stream)
+    }
     fn save_hidden_for_mtp(&self, token_idx: usize, _stream: u64) -> Result<()> {
         self.save_hidden_for_mtp_dispatch(token_idx, _stream)
     }

@@ -206,6 +206,19 @@ impl TransformerModel {
             let n = dflash_capture_layers.len();
             Some(gpu.alloc(n * config.hidden_size * 2)?)
         };
+        let dflash_verify_hidden_rows = if dflash_capture_layers.is_empty() {
+            0
+        } else {
+            (num_drafts + 1).max(17)
+        };
+        let dflash_verify_hidden_save = if dflash_capture_layers.is_empty() {
+            None
+        } else {
+            let n = dflash_capture_layers.len();
+            Some(gpu.alloc(
+                dflash_verify_hidden_rows * n * config.hidden_size * 2,
+            )?)
+        };
 
         // EP command buffer for token broadcast (4 bytes, u32)
         let ep_cmd_buf = gpu.alloc(4)?;
@@ -437,6 +450,8 @@ impl TransformerModel {
             mtp_hidden_save,
             dflash_hidden_save,
             dflash_capture_layers,
+            dflash_verify_hidden_save,
+            dflash_verify_hidden_rows,
             verify2_graph: Mutex::new(std::collections::HashMap::new()),
             verify3_graph: Mutex::new(std::collections::HashMap::new()),
             verify4_graph: Mutex::new(std::collections::HashMap::new()),

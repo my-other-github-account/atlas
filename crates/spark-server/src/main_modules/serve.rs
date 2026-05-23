@@ -318,9 +318,8 @@ pub(crate) async fn serve(mut args: cli::ServeArgs) -> Result<()> {
     let use_speculative = (args.speculative || args.dflash) && scheduler_model.has_proposer();
     let use_self_spec = args.self_speculative && scheduler_model.has_self_speculative();
     let use_ngram_spec = args.ngram_speculative;
-    // For DFlash, force `num_drafts = γ - 1` so the scheduler asks the
-    // proposer for γ tokens (DraftProposer::propose semantics: "up to
-    // num_drafts" → drafts.len() = γ → routes to step_verify_dflash).
+    // z-lab DFlash block_size/gamma includes the previous emitted token in
+    // row 0; rows 1..gamma-1 are speculative drafts.
     let num_drafts = if args.dflash {
         args.dflash_gamma.saturating_sub(1).max(1)
     } else {

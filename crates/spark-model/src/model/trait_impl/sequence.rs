@@ -186,7 +186,7 @@ impl TransformerModel {
         if let Some(ref proposer) = self.proposer
             && let Some(ref mut pstate) = seq.proposer_state
         {
-            proposer.free_state(pstate.as_mut())?;
+            proposer.free_state(pstate.as_mut(), self.gpu.as_ref())?;
         }
 
         self.free_chunked_prefill_meta(seq)?;

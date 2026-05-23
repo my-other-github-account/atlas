@@ -54,6 +54,40 @@ pub struct DflashConfig {
     /// DFlash-specific nested config object.
     #[serde(default)]
     pub dflash_config: Option<DflashSubConfig>,
+    /// Drafter base RoPE theta. Defaults to 10M, matching Qwen3.6-DFlash.
+    #[serde(default = "default_rope_theta")]
+    pub rope_theta: f32,
+    /// HF-style `rope_scaling` block. `None` means plain RoPE; Qwen3.6-DFlash
+    /// v2 ships `rope_scaling: null`.
+    #[serde(default)]
+    pub rope_scaling: Option<DflashRopeScaling>,
+    /// Per-layer attention type from the drafter config. Qwen3 drafters can
+    /// mix `full_attention` and `sliding_attention` layers.
+    #[serde(default)]
+    pub layer_types: Vec<String>,
+    #[serde(default)]
+    pub use_sliding_window: bool,
+    #[serde(default)]
+    pub sliding_window: Option<usize>,
+}
+
+fn default_rope_theta() -> f32 {
+    10_000_000.0
+}
+
+/// Subset of HF `rope_scaling` consumed by the DFlash drafter path.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DflashRopeScaling {
+    #[serde(default, alias = "type")]
+    pub rope_type: Option<String>,
+    #[serde(default)]
+    pub factor: Option<f32>,
+    #[serde(default)]
+    pub beta_fast: Option<f32>,
+    #[serde(default)]
+    pub beta_slow: Option<f32>,
+    #[serde(default)]
+    pub original_max_position_embeddings: Option<f32>,
 }
 
 fn default_block_size() -> usize {

@@ -167,17 +167,45 @@ impl TransformerModel {
                 )?;
             }
         } else if let Some(ref nvfp4) = self.lm_head_nvfp4 {
-            ops::w4a16_gemm(
-                self.gpu.as_ref(),
-                self.w4a16_gemm_kernel,
-                hidden,
-                nvfp4,
-                logits,
-                num_tokens,
-                v,
-                h,
-                stream,
-            )?;
+            if std::env::var("ATLAS_DFLASH_VERIFY_LM_HEAD_GEMV")
+                .ok()
+                .as_deref()
+                == Some("1")
+                && num_tokens <= 17
+            {
+                static LOGGED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::info!(
+                        "DFlash verifier LM head diagnostic: using per-token NVFP4 GEMV for K={} instead of batched GEMM",
+                        num_tokens
+                    );
+                }
+                for t in 0..num_tokens as usize {
+                    ops::w4a16_gemv(
+                        self.gpu.as_ref(),
+                        self.w4a16_gemv_kernel,
+                        hidden.offset(t * h as usize * 2),
+                        nvfp4,
+                        logits.offset(t * v as usize * 2),
+                        v,
+                        h,
+                        stream,
+                    )?;
+                }
+            } else {
+                ops::w4a16_gemm(
+                    self.gpu.as_ref(),
+                    self.w4a16_gemm_kernel,
+                    hidden,
+                    nvfp4,
+                    logits,
+                    num_tokens,
+                    v,
+                    h,
+                    stream,
+                )?;
+            }
         } else {
             ops::dense_gemm(
                 self.gpu.as_ref(),

@@ -458,27 +458,16 @@ impl Qwen3SsmLayer {
                 stream,
             )?;
         } else {
-            // Per-token MoE fallback for K!=2.
-            // CONCURRENT-DECODE BUG (sibling of decode_multi_seq fix at line 1102):
-            // hardcoded `t * h * 4` over-strides for BF16 hidden (GB10 default).
-            let residual_elem = if ctx.config.use_fp32_residual() {
-                4usize
-            } else {
-                2usize
-            };
-            for t in 0..(num_tokens as u32) {
-                let normed2 = normed2_base.offset(t as usize * h * bf16);
-                let moe_out = self.ffn.forward(normed2, ctx, stream)?;
-                let hidden_t = hidden.offset(t as usize * h * residual_elem);
-                ops::residual_add(
-                    ctx.gpu,
-                    self.residual_add_k,
-                    hidden_t,
-                    moe_out,
-                    h as u32,
-                    stream,
-                )?;
-            }
+            self.ffn.forward_batched(normed2_base, num_tokens, ctx, stream)?;
+            let moe_out = ctx.buffers.moe_output();
+            ops::residual_add(
+                ctx.gpu,
+                self.residual_add_k,
+                hidden,
+                moe_out,
+                (num_tokens * h) as u32,
+                stream,
+            )?;
         }
 
         Ok(())

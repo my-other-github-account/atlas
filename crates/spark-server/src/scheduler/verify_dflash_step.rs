@@ -27,17 +27,23 @@ use super::*;
 ///   * Sliding-window state rollback for sliding-attention layers
 ///     (Gemma-4-style; not used by Qwen3.6 targets).
 pub fn step_verify_dflash(model: &dyn Model, a: &mut ActiveSeq, drafts: &[u32], num_drafts: usize) {
+    let timing = std::env::var("ATLAS_DFLASH_TIMING").ok().as_deref() == Some("1");
+    let step_t0 = Instant::now();
     if let Err(e) = model.sync_secondary() {
         tracing::error!("sync_secondary: {e:#}");
         a.finished = true;
         return;
     }
+    let sync_us = step_t0.elapsed().as_micros();
 
-    // tokens = [last_verified, draft_0, draft_1, ..., draft_{γ-1}]
+    // tokens = [last_verified, draft_0, draft_1, ..., draft_{γ-2}].
+    // z-lab DFlash block_size=16 yields 15 speculative rows, so the target
+    // verifier should execute the native K=16/gamma16 path.
     let mut tokens = Vec::with_capacity(drafts.len() + 1);
     tokens.push(a.last_token);
     tokens.extend_from_slice(drafts);
 
+    let verify_t0 = Instant::now();
     let verified = match model.decode_verify_dflash(&tokens, &mut a.seq, 0) {
         Ok(v) => v,
         Err(e) => {
@@ -46,6 +52,7 @@ pub fn step_verify_dflash(model: &dyn Model, a: &mut ActiveSeq, drafts: &[u32], 
             return;
         }
     };
+    let verify_us = verify_t0.elapsed().as_micros();
     a.last_token_time = Instant::now();
 
     // `decode_verify` already advanced `seq.seq_len` by `tokens.len()` and
@@ -69,7 +76,6 @@ pub fn step_verify_dflash(model: &dyn Model, a: &mut ActiveSeq, drafts: &[u32], 
             break;
         }
     }
-
     // Roll back the over-extended `seq_len` and `seq.tokens`. The verify
     // advanced both by `tokens.len() = γ+1` (all γ drafts + the prefix
     // bonus slot). We keep the original prefix + `num_accepted` drafts +
@@ -120,8 +126,10 @@ pub fn step_verify_dflash(model: &dyn Model, a: &mut ActiveSeq, drafts: &[u32], 
         ])
         .inc();
 
+    let block_gamma = drafts.len() + 1;
     tracing::info!(
-        "DFLASH K=γ verify: γ={} accepted={}/{} ({:.0}%) seq_len={}",
+        "DFLASH K=gamma verify: block_gamma={} draft_count={} accepted={}/{} ({:.0}%) seq_len={}",
+        block_gamma,
         drafts.len(),
         num_accepted,
         drafts.len(),
@@ -129,7 +137,7 @@ pub fn step_verify_dflash(model: &dyn Model, a: &mut ActiveSeq, drafts: &[u32], 
         a.seq.seq_len,
     );
 
-    // SSM commit / rollback. Hybrid models (Qwen3.6-A3B has 30 GDN layers)
+    // SSM commit / rollback. Hybrid models (Qwen3.6 has GDN layers)
     // advance recurrent SSM state per-position during verify; without this
     // commit, the canonical h_state stays at position+γ even if only a few
     // drafts were accepted, producing gibberish on subsequent decodes.
@@ -139,17 +147,29 @@ pub fn step_verify_dflash(model: &dyn Model, a: &mut ActiveSeq, drafts: &[u32], 
     //  - 0 < num_accepted < k_verify (partial): canonical = intermediate[num_accepted-1]
     //  - num_accepted == 0: canonical untouched (rollback to checkpoint)
     //
-    // k_verify = drafts.len() + 1 (the prefix bonus position is also verified).
-    let k_verify = drafts.len() + 1;
+    let k_verify = tokens.len();
     let total_accepted = num_accepted + 1; // bonus is always "accepted"
+    let commit_t0 = Instant::now();
     if let Err(e) = model.commit_verify_state_async(&mut a.seq, total_accepted, k_verify) {
         tracing::error!("commit_verify_state_async (dflash): {e:#}");
         a.finished = true;
         return;
     }
+    let commit_us = commit_t0.elapsed().as_micros();
 
-    // Save the latest hidden for the NEXT propose() call. Mirrors the
-    // K=2 verify path's `save_hidden_for_mtp(1, 0)` after accept.
+    // Carry the K=gamma verifier's captured target hiddens into the DFlash
+    // proposer context. The proposer trims this staged block below to row0
+    // plus accepted drafts.
+    let ctx_t0 = Instant::now();
+    if let Err(e) = model.append_staged_dflash_verify_context(&mut a.seq, block_gamma, 0) {
+        tracing::error!("append_staged_dflash_verify_context (dflash): {e:#}");
+        a.finished = true;
+        return;
+    }
+
+    // Save the latest hidden for legacy MTP-compatible proposer hooks. DFlash
+    // uses the staged multi-layer context carry above for its real ctx/KV
+    // cache.
     let bonus_token_idx = total_accepted.saturating_sub(1);
     if let Err(e) = model.save_hidden_for_mtp(bonus_token_idx, 0) {
         tracing::error!("save_hidden_for_mtp (dflash): {e:#}");
@@ -158,9 +178,11 @@ pub fn step_verify_dflash(model: &dyn Model, a: &mut ActiveSeq, drafts: &[u32], 
     if let Err(e) = model.trim_proposer_state(&mut a.seq, num_accepted, 0) {
         tracing::error!("trim_proposer_state: {e:#}");
     }
+    let ctx_us = ctx_t0.elapsed().as_micros();
 
     // Re-propose for next step.
     let _mtp_grammar_mask = mtp_grammar_mask_for(a);
+    let propose_t0 = Instant::now();
     match model.run_mtp_propose_multi(
         a.last_token,
         a.seq.seq_len,
@@ -172,5 +194,20 @@ pub fn step_verify_dflash(model: &dyn Model, a: &mut ActiveSeq, drafts: &[u32], 
         Ok(d) if !d.is_empty() => a.pending_drafts = d,
         Ok(_) => {}
         Err(e) => tracing::error!("run_mtp_propose_multi (dflash): {e:#}"),
+    }
+    let propose_us = propose_t0.elapsed().as_micros();
+    if timing {
+        tracing::info!(
+            "DFLASH timing verify_step sync_us={} verify_us={} commit_us={} ctx_us={} propose_us={} total_us={} accepted={} drafts={} seq_len={}",
+            sync_us,
+            verify_us,
+            commit_us,
+            ctx_us,
+            propose_us,
+            step_t0.elapsed().as_micros(),
+            num_accepted,
+            drafts.len(),
+            a.seq.seq_len,
+        );
     }
 }

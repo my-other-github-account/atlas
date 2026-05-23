@@ -24,7 +24,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kv_cache::PagedKvCache;
 
 use crate::speculative::{DraftProposer, ProposerState};
-use crate::weight_map::DenseWeight;
+use crate::weight_map::{DenseWeight, QuantizedWeight};
 
 /// Kernel handles for the DFlash γ-block forward chain. All resolved once
 /// at `BlockDiffusionDraftHead::from_weights` against the active GPU backend
@@ -35,6 +35,10 @@ pub struct DflashKernels {
     pub residual_rms_norm: KernelHandle,
     pub dense_gemv: KernelHandle,
     pub dense_gemm: KernelHandle,
+    pub w4a16_gemm: KernelHandle,
+    pub w4a16_gemm_t: KernelHandle,
+    pub w4a16_gemv_batch2: KernelHandle,
+    pub w4a16_gemv_batch3: KernelHandle,
     pub rope_qwen3: KernelHandle,
     pub reshape_cache_fp8: KernelHandle,
     pub prefill_attn_dflash_fp8: KernelHandle,
@@ -45,6 +49,8 @@ pub struct DflashKernels {
     /// Non-paged prefill attention (used for the γ-block self-attention
     /// when there's no persistent K/V cache to walk).
     pub prefill_attn: KernelHandle,
+    /// Non-paged DFlash attention: γ query rows over ctx+γ K/V rows.
+    pub prefill_attn_qkv: KernelHandle,
 }
 
 /// Per-step scratch buffers for the γ-block forward.
@@ -90,6 +96,9 @@ pub enum DflashQuantization {
 /// drafter quantization is deferred (see `DflashQuantization`).
 #[allow(dead_code)]
 pub struct DflashLayer {
+    /// Drafter-side sliding-window size for layers whose checkpoint
+    /// `layer_types` entry is `sliding_attention`.
+    pub sliding_window: Option<usize>,
     // Norms
     pub input_layernorm: DenseWeight,
     pub post_attention_layernorm: DenseWeight,
@@ -135,14 +144,41 @@ pub struct DflashProposerState {
     /// circular — fail-fast if exceeded (drafter can't handle longer
     /// context than allocated).
     pub ctx_hidden_acc: DevicePtr,
+    /// Cached output of `hidden_norm(fc(ctx_hidden_acc[row]))`. Layout:
+    /// `[max_ctx_len, draft_hidden]` BF16. `propose()` appends projections
+    /// lazily for newly committed rows so the drafter no longer reprojects
+    /// the full context prefix every step.
+    pub ctx_proj_acc: DevicePtr,
+    /// Cached per-layer ctx K/V after k_proj/v_proj, k_norm, and RoPE.
+    /// Layout per layer: `K[max_ctx_len, kv_dim]` then
+    /// `V[max_ctx_len, kv_dim]`, BF16. This mirrors the reference
+    /// precompute-context-KV path and avoids per-step ctx K/V reprojection.
+    pub ctx_kv_acc: DevicePtr,
     /// Number of populated slots in `ctx_hidden_acc`. Capped at `max_ctx_len`.
     pub ctx_len: usize,
+    /// Number of populated projected slots in `ctx_proj_acc`.
+    pub ctx_proj_len: usize,
+    /// Number of populated per-layer K/V slots in `ctx_kv_acc`.
+    pub ctx_kv_len: usize,
+    /// Start slot for the latest verifier-staged context rows. These rows are
+    /// tentatively appended before accept-prefix resolution, then trimmed in
+    /// `after_verify` to match the accepted prefix.
+    pub pending_ctx_start: usize,
+    /// Number of verifier-staged rows tentatively present after
+    /// `pending_ctx_start`.
+    pub pending_ctx_rows: usize,
     /// Allocation cap for `ctx_hidden_acc` (in slot count). Mirrors the
     /// `max_seq_len` build arg so we can clamp without re-fetching it.
     pub max_ctx_len: usize,
     /// Width (bytes) of one `ctx_hidden_acc` slot — `5 * target_hidden * bf16`.
     /// Stored to avoid re-deriving on every append.
     pub ctx_slot_bytes: usize,
+    /// Width (bytes) of one `ctx_proj_acc` slot — `draft_hidden * bf16`.
+    pub ctx_proj_slot_bytes: usize,
+    /// Width (bytes) of one K or V slot in `ctx_kv_acc`.
+    pub ctx_kv_slot_bytes: usize,
+    /// Width (bytes) of one layer in `ctx_kv_acc`: K table + V table.
+    pub ctx_kv_layer_stride_bytes: usize,
 }
 
 impl ProposerState for DflashProposerState {
@@ -192,6 +228,10 @@ pub struct BlockDiffusionDraftHead {
     /// Target's lm_head GPU pointer. Used for the drafter's per-position
     /// argmax over `[γ, vocab]` logits.
     pub lm_head_shared: DevicePtr,
+    /// Target's NVFP4 lm_head when the verifier uses it. DFlash must score
+    /// candidates through the same projection as the verifier, otherwise
+    /// acceptance compares BF16-drafter argmaxes against NVFP4-target argmaxes.
+    pub lm_head_nvfp4: Option<QuantizedWeight>,
 
     // === Weights from the drafter checkpoint ===
     /// Hidden-norm applied to the projected target context before mixing
@@ -231,13 +271,14 @@ pub struct BlockDiffusionDraftHead {
     /// Used by `alloc_state` to size each new sequence's `ctx_hidden_acc`.
     pub max_seq_len: usize,
 
-    /// Pre-computed yarn inv_freq table (`[head_dim/2]` f32 on GPU).
-    /// Drafter rope_scaling: factor=64, beta_fast=32, beta_slow=1,
-    /// original_max_position_embeddings=4096 (per drafter config.json).
+    /// Pre-computed inv_freq table (`[head_dim/2]` f32 on GPU). Used when
+    /// the drafter checkpoint requests YaRN RoPE; plain RoPE uses theta
+    /// directly through `rope_forward`.
     pub yarn_inv_freq: DevicePtr,
+    /// True when the drafter checkpoint config requests YaRN RoPE.
+    pub rope_uses_yarn: bool,
 
-    /// rope_theta (10000000 for Qwen3.6-DFlash). Stored to pass into the
-    /// rope_yarn kernel each step.
+    /// Drafter RoPE theta, read from the drafter checkpoint config.
     pub rope_theta: f32,
 
     /// rotary_dim. Drafter uses full-rotation (rotary_dim = head_dim = 128).
@@ -271,18 +312,68 @@ impl DraftProposer for BlockDiffusionDraftHead {
         let bf16 = 2usize;
         let ctx_slot_bytes = self.target_layer_ids.len() * self.target_hidden_size * bf16;
         let total = self.max_seq_len * ctx_slot_bytes;
+        let cleanup = |ctx_hidden_acc: Option<spark_runtime::gpu::DevicePtr>,
+                       ctx_proj_acc: Option<spark_runtime::gpu::DevicePtr>,
+                       ctx_kv_acc: Option<spark_runtime::gpu::DevicePtr>| {
+            for ptr in [ctx_hidden_acc, ctx_proj_acc, ctx_kv_acc].into_iter().flatten() {
+                if let Err(e) = gpu.free(ptr) {
+                    tracing::error!("DFlash alloc_state cleanup: gpu.free({:?}): {e:#}", ptr);
+                }
+            }
+        };
+
         let ctx_hidden_acc = gpu.alloc(total)?;
+        let ctx_proj_slot_bytes = self.hidden_size * bf16;
+        let ctx_proj_total = self.max_seq_len * ctx_proj_slot_bytes;
+        let ctx_proj_acc = match gpu.alloc(ctx_proj_total) {
+            Ok(ptr) => ptr,
+            Err(e) => {
+                cleanup(Some(ctx_hidden_acc), None, None);
+                return Err(e);
+            }
+        };
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        let ctx_kv_slot_bytes = kv_dim * bf16;
+        let ctx_kv_layer_stride_bytes = self.max_seq_len * ctx_kv_slot_bytes * 2;
+        let ctx_kv_total = self.num_layers * ctx_kv_layer_stride_bytes;
+        let ctx_kv_acc = match gpu.alloc(ctx_kv_total) {
+            Ok(ptr) => ptr,
+            Err(e) => {
+                cleanup(Some(ctx_hidden_acc), Some(ctx_proj_acc), None);
+                return Err(e);
+            }
+        };
         // Initialize to zero so stale data doesn't leak between sequences.
-        gpu.memset(ctx_hidden_acc, 0, total)?;
+        if let Err(e) = gpu.memset(ctx_hidden_acc, 0, total) {
+            cleanup(Some(ctx_hidden_acc), Some(ctx_proj_acc), Some(ctx_kv_acc));
+            return Err(e);
+        }
+        if let Err(e) = gpu.memset(ctx_proj_acc, 0, ctx_proj_total) {
+            cleanup(Some(ctx_hidden_acc), Some(ctx_proj_acc), Some(ctx_kv_acc));
+            return Err(e);
+        }
+        if let Err(e) = gpu.memset(ctx_kv_acc, 0, ctx_kv_total) {
+            cleanup(Some(ctx_hidden_acc), Some(ctx_proj_acc), Some(ctx_kv_acc));
+            return Err(e);
+        }
         Ok(Box::new(DflashProposerState {
             block_table: Vec::with_capacity(64),
             seq_len: 0,
             last_num_drafted: 0,
             prefill_done: false,
             ctx_hidden_acc,
+            ctx_proj_acc,
+            ctx_kv_acc,
             ctx_len: 0,
+            ctx_proj_len: 0,
+            ctx_kv_len: 0,
+            pending_ctx_start: 0,
+            pending_ctx_rows: 0,
             max_ctx_len: self.max_seq_len,
             ctx_slot_bytes,
+            ctx_proj_slot_bytes,
+            ctx_kv_slot_bytes,
+            ctx_kv_layer_stride_bytes,
         }))
     }
 
@@ -323,17 +414,66 @@ impl DraftProposer for BlockDiffusionDraftHead {
             .as_any_mut()
             .downcast_mut::<DflashProposerState>()
             .ok_or_else(|| anyhow::anyhow!("Invalid DFlash proposer state"))?;
-        // Phase 1: no real KV trim because `propose()` is a stub. Phase 2
-        // adds the rollback that drops `(last_num_drafted - num_accepted)`
-        // tokens from each layer's paged cache.
-        let _ = num_accepted;
+        if dstate.pending_ctx_rows > 0 {
+            // Reference DFlash keeps target-hidden context for the current
+            // block's row 0 plus accepted draft rows, then crops away the
+            // rejected/future rows. The bonus token is only the next row-0
+            // embedding, so its hidden is not appended yet.
+            let keep_rows = (num_accepted + 1).min(dstate.pending_ctx_rows);
+            let new_len = dstate
+                .pending_ctx_start
+                .saturating_add(keep_rows)
+                .min(dstate.max_ctx_len);
+            dstate.ctx_len = new_len;
+            if dstate.ctx_proj_len > dstate.ctx_len {
+                dstate.ctx_proj_len = dstate.ctx_len;
+            }
+            if dstate.ctx_kv_len > dstate.ctx_len {
+                dstate.ctx_kv_len = dstate.ctx_len;
+            }
+            dstate.pending_ctx_start = 0;
+            dstate.pending_ctx_rows = 0;
+        }
         dstate.last_num_drafted = 0;
         Ok(())
     }
 
-    fn free_state(&self, _state: &mut dyn ProposerState) -> Result<()> {
-        // Phase 1: nothing to free (no allocated KV blocks yet). Phase 2
-        // reclaims paged blocks across all drafter layers.
+    fn free_state(
+        &self,
+        state: &mut dyn ProposerState,
+        gpu: &dyn spark_runtime::gpu::GpuBackend,
+    ) -> Result<()> {
+        let dstate = state
+            .as_any_mut()
+            .downcast_mut::<DflashProposerState>()
+            .ok_or_else(|| anyhow::anyhow!("Invalid DFlash proposer state"))?;
+        let mut first_error = None;
+        let mut free_owned = |name: &str, ptr: &mut DevicePtr| {
+            if ptr.0 == 0 {
+                return;
+            }
+            let owned = *ptr;
+            if let Err(e) = gpu.free(owned) {
+                tracing::error!("DFlash free_state: gpu.free({name}={owned:?}): {e:#}");
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+            *ptr = DevicePtr(0);
+        };
+        free_owned("ctx_hidden_acc", &mut dstate.ctx_hidden_acc);
+        free_owned("ctx_proj_acc", &mut dstate.ctx_proj_acc);
+        free_owned("ctx_kv_acc", &mut dstate.ctx_kv_acc);
+        dstate.block_table.clear();
+        dstate.seq_len = 0;
+        dstate.ctx_len = 0;
+        dstate.ctx_proj_len = 0;
+        dstate.ctx_kv_len = 0;
+        dstate.pending_ctx_start = 0;
+        dstate.pending_ctx_rows = 0;
+        if let Some(e) = first_error {
+            return Err(e);
+        }
         Ok(())
     }
 }

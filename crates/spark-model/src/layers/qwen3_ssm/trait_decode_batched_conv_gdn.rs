@@ -260,6 +260,85 @@ impl Qwen3SsmLayer {
                 (nv * 2) as u32, // gb_stride
                 stream,
             )?;
+        } else if num_tokens == 16 && self.gdn_wy16_k.0 != 0 {
+            // ── K=16 (DFlash block_size=16): fused WY-Chunkwise path ──
+            if self.conv1d_l2norm_k16_k.0 != 0 {
+                let conv_inter_stride_floats = (conv_bytes / 4) as u32;
+                ops::conv1d_update_l2norm_k16(
+                    ctx.gpu,
+                    self.conv1d_l2norm_k16_k,
+                    ssm_state.conv_state,
+                    deinterleaved,
+                    &self.ssm.conv1d,
+                    conv_out_buf,
+                    ssm_state.conv_state_intermediates[0],
+                    conv_inter_stride_floats,
+                    conv_dim as u32,
+                    d_conv as u32,
+                    num_tokens as u32,
+                    qkvz_size as u32,
+                    conv_dim as u32,
+                    qk_ch,
+                    kd as u32,
+                    1e-6,
+                    stream,
+                )?;
+            } else {
+                for t in 0..(num_tokens as u32) {
+                    let qkv_t = deinterleaved.offset(t as usize * qkvz_size * bf16);
+                    let conv_out_t = conv_out_buf.offset(t as usize * conv_dim * bf16);
+                    ops::conv1d_update_l2norm(
+                        ctx.gpu,
+                        self.conv1d_l2norm_k,
+                        ssm_state.conv_state,
+                        qkv_t,
+                        &self.ssm.conv1d,
+                        conv_out_t,
+                        conv_dim as u32,
+                        d_conv as u32,
+                        1,
+                        qk_ch,
+                        kd as u32,
+                        1e-6,
+                        stream,
+                    )?;
+                    ctx.gpu.copy_d2d_async(
+                        ssm_state.conv_state,
+                        ssm_state.conv_state_intermediates[t as usize],
+                        conv_bytes,
+                        stream,
+                    )?;
+                }
+            }
+
+            let q_ptr = conv_out_buf;
+            let k_ptr = conv_out_buf.offset(key_dim * bf16);
+            let v_ptr = conv_out_buf.offset(key_dim * 2 * bf16);
+            let gate_ptr = gates_buf;
+            let beta_ptr = gates_buf.offset(nv * fp32);
+            let inter_stride_floats = (h_bytes / 4) as u32;
+            ops::gdn_decode_wy16(
+                ctx.gpu,
+                self.gdn_wy16_k,
+                ssm_state.h_state,
+                q_ptr,
+                k_ptr,
+                v_ptr,
+                gate_ptr,
+                beta_ptr,
+                gdn_out_buf,
+                ssm_state.h_state_intermediates[0],
+                inter_stride_floats,
+                1, // batch_size
+                nk as u32,
+                nv as u32,
+                kd as u32,
+                vd as u32,
+                conv_dim as u32, // qk_stride
+                conv_dim as u32, // v_stride
+                (nv * 2) as u32, // gb_stride
+                stream,
+            )?;
         } else if num_tokens == 17 && self.gdn_wy17_k.0 != 0 {
             // ── K=17 (DFlash γ+1): fused WY-Chunkwise path ──
             for t in 0..(num_tokens as u32) {

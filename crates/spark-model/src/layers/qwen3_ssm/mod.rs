@@ -62,6 +62,7 @@ pub struct Qwen3SsmLayer {
     deinterleave_k: KernelHandle,
     conv1d_k: KernelHandle,
     conv1d_l2norm_k: KernelHandle,
+    conv1d_l2norm_k16_k: KernelHandle,
     conv1d_l2norm_f32_k: KernelHandle,
     gdn_k: KernelHandle,
     gdn_f32_k: KernelHandle,
@@ -107,6 +108,9 @@ pub struct Qwen3SsmLayer {
     gdn_wy2_k: KernelHandle,
     gdn_wy3_k: KernelHandle,
     gdn_wy4_k: KernelHandle,
+    /// WY-Chunkwise K=16 GDN verify for upstream DFlash block_size=16
+    /// (last committed token + 15 speculative rows).
+    gdn_wy16_k: KernelHandle,
     /// WY-Chunkwise K=17 GDN verify (DFlash γ+1). Only present in
     /// qwen3.6-35b-a3b's PTX module set; NULL handle for other targets,
     /// in which case decode_batched(K=17) falls through to the sequential

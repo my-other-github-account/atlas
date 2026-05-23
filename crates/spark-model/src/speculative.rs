@@ -85,8 +85,8 @@ pub trait DraftProposer: Send + Sync {
     /// Free per-sequence proposer state (KV cache blocks, etc.).
     ///
     /// Must be called when a sequence is finished to avoid resource leaks.
-    fn free_state(&self, state: &mut dyn ProposerState) -> Result<()> {
-        let _ = state;
+    fn free_state(&self, state: &mut dyn ProposerState, gpu: &dyn GpuBackend) -> Result<()> {
+        let _ = (state, gpu);
         Ok(())
     }
 }

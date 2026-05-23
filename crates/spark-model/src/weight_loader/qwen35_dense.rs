@@ -12,8 +12,8 @@ use crate::layers::{DenseFfnLayer, FfnComponent, Qwen3AttentionLayer, Qwen3SsmLa
 use crate::tp_shard::{TpShardKind, load_qkvo_tp, shard_dense_bf16, shard_quantized_nvfp4};
 use crate::weight_map::{
     AttentionWeights, DenseWeight, MtpWeights, Nvfp4Variant, SsmWeights, dense, dense_auto,
-    dequant_nvfp4_to_bf16, detect_nvfp4_variant, gpu_concat_rows, interleave_ba, load_dense_ffn,
-    load_kv_scales, load_mtp, load_ssm_qwen35, quantize_to_nvfp4, quantized_auto,
+    dense_keep_f32, dequant_nvfp4_to_bf16, detect_nvfp4_variant, gpu_concat_rows, interleave_ba,
+    load_dense_ffn, load_kv_scales, load_mtp, load_ssm_qwen35, quantize_to_nvfp4, quantized_auto,
 };
 
 pub struct Qwen35DenseWeightLoader;
@@ -189,44 +189,64 @@ impl ModelWeightLoader for Qwen35DenseWeightLoader {
                     let value_dim = nv * config.linear_value_head_dim;
                     let la = format!("{lp}.linear_attn");
 
-                    // SSM projections may be BF16 or NVFP4 depending on quantizer.
-                    // If NVFP4 (weight_packed exists), dequant to BF16 for concat pipeline.
-                    let ssm_quantized = store.contains(&format!("{la}.in_proj_qkv.weight_packed"));
+                    // SSM projections may be mixed BF16/NVFP4 depending on
+                    // the quantizer's ignore list. Qwen3.6-27B NVFP4 keeps
+                    // in_proj_qkv/in_proj_z BF16 but stores out_proj as
+                    // compressed-tensors NVFP4, so probe each projection
+                    // independently instead of keying the whole branch off
+                    // in_proj_qkv only.
+                    let qkv_quantized =
+                        store.contains(&format!("{la}.in_proj_qkv.weight_packed"));
+                    let z_quantized = store.contains(&format!("{la}.in_proj_z.weight_packed"));
+                    let out_quantized = store.contains(&format!("{la}.out_proj.weight_packed"));
 
-                    let (qkv_dense, z_dense, out_proj_dense) = if ssm_quantized {
-                        let qkv = dequant_nvfp4_to_bf16(
-                            store,
-                            &format!("{la}.in_proj_qkv"),
-                            qkv_rows,
-                            h,
-                            gpu,
-                        )?;
-                        let z = dequant_nvfp4_to_bf16(
-                            store,
-                            &format!("{la}.in_proj_z"),
-                            z_rows,
-                            h,
-                            gpu,
-                        )?;
-                        let out = dequant_nvfp4_to_bf16(
-                            store,
-                            &format!("{la}.out_proj"),
-                            h,
-                            value_dim,
-                            gpu,
-                        )?;
-                        (qkv, z, out)
-                    } else {
-                        let ssm35 = load_ssm_qwen35(store, &lp, gpu, variant)?;
-                        (ssm35.in_proj_qkv, ssm35.in_proj_z, ssm35.out_proj)
-                    };
+                    let (qkv_dense, z_dense, out_proj_dense) =
+                        if qkv_quantized || z_quantized || out_quantized {
+                            let qkv = if qkv_quantized {
+                                dequant_nvfp4_to_bf16(
+                                    store,
+                                    &format!("{la}.in_proj_qkv"),
+                                    qkv_rows,
+                                    h,
+                                    gpu,
+                                )?
+                            } else {
+                                dense_auto(store, &format!("{la}.in_proj_qkv.weight"), gpu)?
+                            };
+                            let z = if z_quantized {
+                                dequant_nvfp4_to_bf16(
+                                    store,
+                                    &format!("{la}.in_proj_z"),
+                                    z_rows,
+                                    h,
+                                    gpu,
+                                )?
+                            } else {
+                                dense_auto(store, &format!("{la}.in_proj_z.weight"), gpu)?
+                            };
+                            let out = if out_quantized {
+                                dequant_nvfp4_to_bf16(
+                                    store,
+                                    &format!("{la}.out_proj"),
+                                    h,
+                                    value_dim,
+                                    gpu,
+                                )?
+                            } else {
+                                dense_auto(store, &format!("{la}.out_proj.weight"), gpu)?
+                            };
+                            (qkv, z, out)
+                        } else {
+                            let ssm35 = load_ssm_qwen35(store, &lp, gpu, variant)?;
+                            (ssm35.in_proj_qkv, ssm35.in_proj_z, ssm35.out_proj)
+                        };
 
                     // A, B are always BF16
                     let in_proj_a = dense(store, &format!("{la}.in_proj_a.weight"))?;
                     let in_proj_b = dense(store, &format!("{la}.in_proj_b.weight"))?;
                     let conv1d = dense(store, &format!("{la}.conv1d.weight"))?;
-                    let a_log = dense(store, &format!("{la}.A_log"))?;
-                    let dt_bias = dense(store, &format!("{la}.dt_bias"))?;
+                    let a_log = dense_keep_f32(store, &format!("{la}.A_log"), gpu)?;
+                    let dt_bias = dense_keep_f32(store, &format!("{la}.dt_bias"), gpu)?;
                     let norm = dense(store, &format!("{la}.norm.weight"))?;
 
                     let qkvz_dense =
