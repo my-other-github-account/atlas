@@ -342,6 +342,23 @@ pub trait Model: Send + Sync {
         self.decode_verify_graphed_kgamma(tokens, seq, stream)
     }
 
+    /// Append DFlash verifier-captured hidden rows into the proposer context.
+    ///
+    /// DFlash K=gamma verification captures row-wise target hiddens while
+    /// running the target model. The scheduler resolves the accept prefix
+    /// after that verifier returns, so implementations may append the staged
+    /// rows here and let `trim_proposer_state` keep only row0 plus accepted
+    /// draft rows. Non-DFlash models are a no-op.
+    fn append_staged_dflash_verify_context(
+        &self,
+        seq: &mut SequenceState,
+        k: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let _ = (seq, k, stream);
+        Ok(())
+    }
+
     /// Save the post-norm hidden state at `token_idx` (0 or 1) to a
     /// dedicated MTP input buffer. Must precede `run_mtp_propose` — MTP
     /// overwrites shared buffers including `norm_output`.

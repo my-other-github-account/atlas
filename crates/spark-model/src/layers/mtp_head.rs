@@ -347,7 +347,7 @@ impl DraftProposer for MtpHead {
         Ok(())
     }
 
-    fn free_state(&self, state: &mut dyn ProposerState) -> Result<()> {
+    fn free_state(&self, state: &mut dyn ProposerState, _gpu: &dyn GpuBackend) -> Result<()> {
         let mtp_state = state
             .as_any_mut()
             .downcast_mut::<MtpProposerState>()

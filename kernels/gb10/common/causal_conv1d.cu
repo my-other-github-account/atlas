@@ -407,6 +407,124 @@ extern "C" __global__ void causal_conv1d_update_l2norm(
 }
 
 // ============================================================
+// K=16 fused conv1d update + SiLU + L2 norm.
+// ============================================================
+// Processes 16 verify rows in one launch while saving the per-token
+// conv_state intermediates needed for speculative rollback.
+//
+// input:  [seq_len, input_stride] BF16
+// output: [seq_len, output_stride] BF16
+// conv_state_intermediates: [seq_len, dim, d_conv] FP32, strided by
+// intermediate_stride_floats between token rows.
+extern "C" __global__ void causal_conv1d_update_l2norm_k16(
+    float* __restrict__ conv_state,
+    const __nv_bfloat16* __restrict__ input,
+    const __nv_bfloat16* __restrict__ weight,
+    const float* __restrict__ bias,
+    __nv_bfloat16* __restrict__ output,
+    float* __restrict__ conv_state_intermediates,
+    unsigned int intermediate_stride_floats,
+    unsigned int dim,
+    unsigned int d_conv,
+    unsigned int seq_len,
+    unsigned int input_stride,
+    unsigned int output_stride,
+    unsigned int qk_channels,
+    unsigned int head_dim,
+    float l2_eps
+) {
+    const unsigned int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int block_start = blockIdx.x * blockDim.x;
+    const bool block_needs_l2 = (block_start < qk_channels);
+    const bool valid = ch < dim;
+
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float w_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float b_val = (bias != nullptr && valid) ? bias[ch] : 0.0f;
+
+    if (valid) {
+        float* state = conv_state + ch * d_conv;
+        const __nv_bfloat16* w = weight + ch * d_conv;
+        #pragma unroll
+        for (unsigned int k = 0; k < 4; k++) {
+            if (k < d_conv) {
+                s[k] = state[k];
+                w_reg[k] = (float)w[k];
+            }
+        }
+    }
+
+    for (unsigned int t = 0; t < 16; t++) {
+        const bool active_t = t < seq_len;
+        float silu = 0.0f;
+
+        if (valid && active_t) {
+            const float new_val = (float)input[(unsigned long long)t * input_stride + ch];
+            s[0] = s[1];
+            s[1] = s[2];
+            s[2] = s[3];
+            s[3] = new_val;
+
+            float* inter = conv_state_intermediates
+                + (unsigned long long)t * intermediate_stride_floats
+                + ch * d_conv;
+            #pragma unroll
+            for (unsigned int k = 0; k < 4; k++) {
+                if (k < d_conv) inter[k] = s[k];
+            }
+
+            float acc = b_val;
+            #pragma unroll
+            for (unsigned int k = 0; k < 4; k++) {
+                if (k < d_conv) acc += s[k] * w_reg[k];
+            }
+            const float sigmoid_acc = 1.0f / (1.0f + __expf(-acc));
+            silu = acc * sigmoid_acc;
+        }
+
+        if (block_needs_l2) {
+            float sq = (valid && active_t) ? (silu * silu) : 0.0f;
+            const unsigned int warp_id = tid / 32;
+            const unsigned int lane = tid % 32;
+            for (int offset = 16; offset >= 1; offset >>= 1) {
+                sq += __shfl_down_sync(0xFFFFFFFF, sq, offset);
+            }
+
+            __shared__ float warp_sums[8];
+            if (lane == 0) warp_sums[warp_id] = sq;
+            __syncthreads();
+
+            const unsigned int head_in_block = tid / head_dim;
+            const unsigned int base_warp = head_in_block * (head_dim / 32);
+            if (tid == 0 || tid == head_dim) {
+                float total = warp_sums[base_warp] + warp_sums[base_warp + 1]
+                            + warp_sums[base_warp + 2] + warp_sums[base_warp + 3];
+                warp_sums[base_warp] = rsqrtf(total + l2_eps);
+            }
+            __syncthreads();
+
+            if (valid && active_t) {
+                silu *= warp_sums[base_warp];
+            }
+        }
+
+        if (valid && active_t) {
+            output[(unsigned long long)t * output_stride + ch] = __float2bfloat16(silu);
+        }
+        __syncthreads();
+    }
+
+    if (valid) {
+        float* state = conv_state + ch * d_conv;
+        #pragma unroll
+        for (unsigned int k = 0; k < 4; k++) {
+            if (k < d_conv) state[k] = s[k];
+        }
+    }
+}
+
+// ============================================================
 // FP32 OUTPUT variant of fused conv1d + L2 norm.
 // Prevents BF16 precision drift in the SSM recurrent path at 8k+ tokens.
 // ============================================================

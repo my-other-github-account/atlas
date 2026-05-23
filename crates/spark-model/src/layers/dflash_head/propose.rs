@@ -5,7 +5,7 @@
 //! Split out of `dflash_head.rs` for file-size budget. Trait impl
 //! delegates to [`BlockDiffusionDraftHead::propose_drafts`].
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use spark_runtime::gpu::DevicePtr;
 
 use super::{BlockDiffusionDraftHead, DflashProposerState};
@@ -197,51 +197,33 @@ impl BlockDiffusionDraftHead {
         // (`ctx_len=0`) — it was trained with 5×target_hidden ctx, so
         // first-token acceptance will be poor (<<70%). Adding ctx is the
         // next iteration on top of `forward_block`.
-        let _ = num_drafts;
-
-        // Append the model's latest single-slot ctx capture into the
-        // per-seq accumulator. Skip when `target_hidden_stack` is None
-        // (e.g. EP=2 worker rank or the very first call before any
-        // capture has fired). Capping at `max_ctx_len` to keep within
-        // allocated bounds — drafter quality plateaus past a few hundred
-        // ctx positions anyway.
-        //
-        // ATLAS_DFLASH_DEBUG_NO_DECODE_APPEND=1 disables the post-decode
-        // append. The captured target_hidden_stack is the K-1 token of
-        // the last K=2 verify (the draft, NOT the bonus). On REJECT
-        // (the typical case during cold-start training-distribution
-        // mismatch) the draft was never accepted, so appending its
-        // hiddens to the accumulator poisons the ctx for subsequent
-        // propose() calls. Setting this flag uses ONLY prefill captures
-        // — clean ctx isolation for diagnosing real-traffic acceptance.
-        let skip_decode_append = std::env::var("ATLAS_DFLASH_DEBUG_NO_DECODE_APPEND")
-            .ok()
-            .as_deref()
-            == Some("1");
-        if !skip_decode_append
-            && let Some(latest_ctx) = target_hidden_stack
-            && dstate.ctx_len < dstate.max_ctx_len
-        {
-            let dst_offset = dstate.ctx_len * dstate.ctx_slot_bytes;
-            ctx.gpu.copy_d2d_async(
-                latest_ctx,
-                dstate.ctx_hidden_acc.offset(dst_offset),
-                dstate.ctx_slot_bytes,
-                _stream,
-            )?;
-            dstate.ctx_len += 1;
+        append_latest_context_capture(dstate, ctx, _stream, target_hidden_stack, position)?;
+        if num_drafts == 0 {
+            dstate.last_num_drafted = 0;
+            return Ok(Vec::new());
         }
+        self.ensure_projected_context_cache(dstate, ctx, _stream)?;
 
-        let drafts = self
+        let block_tokens = self
             .forward_block(
                 last_token,
                 position,
                 ctx,
                 _stream,
-                // Pass the accumulator's start pointer + `ctx_len` so
-                // forward_block knows how many ctx positions to project.
-                if dstate.ctx_len > 0 {
-                    Some((dstate.ctx_hidden_acc, dstate.ctx_len))
+                // Pass the projected-context accumulator; forward_block
+                // selects the most recent ctx window from it.
+                if dstate.ctx_proj_len > 0 {
+                    Some((dstate.ctx_proj_acc, dstate.ctx_proj_len))
+                } else {
+                    None
+                },
+                if dstate.ctx_kv_len > 0 {
+                    Some((
+                        dstate.ctx_kv_acc,
+                        dstate.ctx_kv_len,
+                        dstate.ctx_kv_slot_bytes,
+                        dstate.ctx_kv_layer_stride_bytes,
+                    ))
                 } else {
                     None
                 },
@@ -250,25 +232,262 @@ impl BlockDiffusionDraftHead {
                 tracing::warn!("DFlash forward_block failed, falling back to no-spec: {e:#}");
                 e
             })?;
-        // Phase 2.5e scaffolding: K=γ verify path is implemented in model.rs
-        // (decode_verify_graphed_kgamma) and dispatched via step_verify_dflash
-        // when drafts.len()>=4. However, per-step output corruption (output
-        // starts correct then degenerates to gibberish at K=5) indicates an
-        // SSM state-management mismatch between the generic K=γ path and the
-        // hand-tuned K=2/3/4 specializations: the K=N!=2/3/4 fallback writes
-        // intermediates differently from the WY-chunkwise kernels, causing
-        // partial-accept rollback to land on stale state.
-        //
-        // Until the SSM intermediate semantics are reconciled (kernel work),
-        // cap drafts at 1 → forces scheduler to use step_verify_k2 which
-        // produces correct output. Set ATLAS_DFLASH_DRAFT_CAP=N to override
-        // (N=γ to test the K=γ path; N=1 is the safe default).
+        // z-lab DFlash block_size/gamma includes the already-emitted token
+        // at row 0; rows 1..gamma-1 are speculative drafts.
         let cap: usize = std::env::var("ATLAS_DFLASH_DRAFT_CAP")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(1);
-        let drafts = drafts.into_iter().take(cap).collect::<Vec<_>>();
+            .unwrap_or(num_drafts);
+        let candidate_count = block_tokens.len();
+        let speculative_width = cap.min(num_drafts).min(candidate_count);
+        let drafts = block_tokens
+            .into_iter()
+            .take(speculative_width)
+            .collect::<Vec<_>>();
+        static ROW0_ALIGNMENT_LOGGED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !ROW0_ALIGNMENT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                "DFlash row0 skip path active: q_len={} candidate_rows={} returned_drafts={} cap={} scheduler_num_drafts={} last_token={}",
+                self.gamma,
+                candidate_count,
+                drafts.len(),
+                cap,
+                num_drafts,
+                last_token,
+            );
+        }
         dstate.last_num_drafted = drafts.len();
         Ok(drafts)
     }
+
+    fn ensure_projected_context_cache(
+        &self,
+        dstate: &mut DflashProposerState,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        use crate::layers::ops;
+
+        if dstate.ctx_proj_len > dstate.ctx_len {
+            dstate.ctx_proj_len = 0;
+            dstate.ctx_kv_len = 0;
+        }
+        let start = dstate.ctx_proj_len;
+        let rows = dstate.ctx_len.saturating_sub(start);
+        let bf16 = 2usize;
+        let target_hidden_dim = self.target_layer_ids.len() * self.target_hidden_size;
+        let expected_ctx_slot = target_hidden_dim * bf16;
+        let expected_proj_slot = self.hidden_size * bf16;
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        let expected_kv_slot = kv_dim * bf16;
+        let expected_kv_stride = dstate.max_ctx_len * expected_kv_slot * 2;
+        if dstate.ctx_slot_bytes != expected_ctx_slot
+            || dstate.ctx_proj_slot_bytes != expected_proj_slot
+            || dstate.ctx_kv_slot_bytes != expected_kv_slot
+            || dstate.ctx_kv_layer_stride_bytes != expected_kv_stride
+        {
+            bail!("DFlash projected-context cache slot size mismatch");
+        }
+
+        if rows > 0 {
+            let dst = dstate
+                .ctx_proj_acc
+                .offset(start * dstate.ctx_proj_slot_bytes);
+            let src = dstate.ctx_hidden_acc.offset(start * dstate.ctx_slot_bytes);
+            if rows == 1 {
+                ops::dense_gemv(
+                    ctx.gpu,
+                    self.kernels.dense_gemv,
+                    src,
+                    &self.fc,
+                    dst,
+                    self.hidden_size as u32,
+                    target_hidden_dim as u32,
+                    stream,
+                )?;
+            } else {
+                ops::dense_gemm(
+                    ctx.gpu,
+                    self.kernels.dense_gemm,
+                    src,
+                    &self.fc,
+                    dst,
+                    rows as u32,
+                    self.hidden_size as u32,
+                    target_hidden_dim as u32,
+                    stream,
+                )?;
+            }
+            ops::rms_norm(
+                ctx.gpu,
+                self.kernels.rms_norm,
+                dst,
+                &self.hidden_norm,
+                dst,
+                rows as u32,
+                self.hidden_size as u32,
+                self.rms_norm_eps,
+                stream,
+            )?;
+            dstate.ctx_proj_len = dstate.ctx_len;
+        }
+
+        if dstate.ctx_kv_len > dstate.ctx_proj_len {
+            dstate.ctx_kv_len = 0;
+        }
+        let mut kv_start = dstate.ctx_kv_len;
+        while kv_start < dstate.ctx_proj_len {
+            let rows_left = dstate.ctx_proj_len - kv_start;
+            let chunk_rows = rows_left.min(self.ctx_window.max(1));
+            let pos_host: Vec<i32> = (kv_start..kv_start + chunk_rows)
+                .map(|p| p as i32)
+                .collect();
+            let pos_bytes: Vec<u8> = pos_host.iter().flat_map(|p| p.to_le_bytes()).collect();
+            ctx.gpu.copy_h2d(&pos_bytes, self.scratch.position_ids)?;
+            ctx.gpu.memset(
+                self.scratch.q_buf,
+                0,
+                chunk_rows * self.num_q_heads * self.head_dim * bf16,
+            )?;
+            let proj_src = dstate
+                .ctx_proj_acc
+                .offset(kv_start * dstate.ctx_proj_slot_bytes);
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                let layer_base =
+                    dstate.ctx_kv_acc.offset(layer_idx * dstate.ctx_kv_layer_stride_bytes);
+                let k_dst = layer_base.offset(kv_start * dstate.ctx_kv_slot_bytes);
+                let v_dst = layer_base.offset(
+                    dstate.max_ctx_len * dstate.ctx_kv_slot_bytes
+                        + kv_start * dstate.ctx_kv_slot_bytes,
+                );
+                ops::dense_gemm(
+                    ctx.gpu,
+                    self.kernels.dense_gemm,
+                    proj_src,
+                    &layer.k_proj,
+                    k_dst,
+                    chunk_rows as u32,
+                    kv_dim as u32,
+                    self.hidden_size as u32,
+                    stream,
+                )?;
+                ops::dense_gemm(
+                    ctx.gpu,
+                    self.kernels.dense_gemm,
+                    proj_src,
+                    &layer.v_proj,
+                    v_dst,
+                    chunk_rows as u32,
+                    kv_dim as u32,
+                    self.hidden_size as u32,
+                    stream,
+                )?;
+                ops::rms_norm(
+                    ctx.gpu,
+                    self.kernels.rms_norm,
+                    k_dst,
+                    &layer.k_norm,
+                    k_dst,
+                    chunk_rows as u32 * self.num_kv_heads as u32,
+                    self.head_dim as u32,
+                    self.rms_norm_eps,
+                    stream,
+                )?;
+                if self.rope_uses_yarn {
+                    ops::rope_yarn(
+                        ctx.gpu,
+                        self.kernels.rope_qwen3,
+                        self.scratch.q_buf,
+                        k_dst,
+                        self.scratch.position_ids,
+                        chunk_rows as u32,
+                        self.num_q_heads as u32,
+                        self.num_kv_heads as u32,
+                        self.head_dim as u32,
+                        self.rotary_dim as u32,
+                        self.yarn_inv_freq,
+                        self.rope_theta,
+                        stream,
+                    )?;
+                } else {
+                    ops::rope(
+                        ctx.gpu,
+                        self.kernels.rope_qwen3,
+                        self.scratch.q_buf,
+                        k_dst,
+                        self.scratch.position_ids,
+                        chunk_rows as u32,
+                        self.num_q_heads as u32,
+                        self.num_kv_heads as u32,
+                        self.head_dim as u32,
+                        self.rotary_dim as u32,
+                        self.rope_theta,
+                        stream,
+                    )?;
+                }
+            }
+            kv_start += chunk_rows;
+            dstate.ctx_kv_len = kv_start;
+        }
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                "DFlash projected ctx/KV cache active: lazy fc+hidden_norm and per-layer K/V for newly committed rows"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn append_latest_context_capture(
+    dstate: &mut DflashProposerState,
+    ctx: &ForwardContext,
+    stream: u64,
+    target_hidden_stack: Option<DevicePtr>,
+    position: usize,
+) -> Result<()> {
+    // The correct DFlash loop appends all committed verifier rows after
+    // verification resolves, not a single stale "latest" row immediately
+    // before proposing. Keep the old path behind an opt-in diagnostic flag
+    // so existing row-dump/debug scripts can still force it when needed.
+    let legacy_decode_append = std::env::var("ATLAS_DFLASH_LEGACY_DECODE_APPEND")
+        .ok()
+        .as_deref()
+        == Some("1");
+    let append_bootstrap_row = !legacy_decode_append
+        && target_hidden_stack.is_some()
+        && dstate.ctx_len < position
+        && dstate.ctx_len + 1 == position;
+    if !legacy_decode_append && !append_bootstrap_row {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                "DFlash committed-row ctx carry active: legacy latest-row append disabled"
+            );
+        }
+        return Ok(());
+    }
+    if let Some(latest_ctx) = target_hidden_stack
+        && dstate.ctx_len < dstate.max_ctx_len
+    {
+        let dst_offset = dstate.ctx_len * dstate.ctx_slot_bytes;
+        ctx.gpu.copy_d2d_async(
+            latest_ctx,
+            dstate.ctx_hidden_acc.offset(dst_offset),
+            dstate.ctx_slot_bytes,
+            stream,
+        )?;
+        dstate.ctx_len += 1;
+        if append_bootstrap_row {
+            static LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!(
+                    "DFlash bootstrap ctx alignment active: appended committed bootstrap row before first proposal"
+                );
+            }
+        }
+    }
+    Ok(())
 }

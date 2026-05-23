@@ -88,6 +88,52 @@ pub fn conv1d_update_l2norm(
         .launch(stream)
 }
 
+/// K=16 fused conv1d update + SiLU + L2 normalization.
+///
+/// Saves all per-token conv_state intermediates in a contiguous pool region,
+/// matching `SsmStatePool::conv_intermediate(..., token_idx)` layout.
+#[allow(clippy::too_many_arguments)]
+pub fn conv1d_update_l2norm_k16(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    conv_state: DevicePtr,
+    input: DevicePtr,
+    weight: &DenseWeight,
+    output: DevicePtr,
+    conv_state_intermediates: DevicePtr,
+    intermediate_stride_floats: u32,
+    d_inner: u32,
+    d_conv: u32,
+    seq_len: u32,
+    input_stride: u32,
+    output_stride: u32,
+    qk_channels: u32,
+    head_dim: u32,
+    l2_eps: f32,
+    stream: u64,
+) -> Result<()> {
+    let bias_ptr = DevicePtr::NULL;
+    KernelLaunch::new(gpu, kernel)
+        .grid([div_ceil(d_inner, 256), 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(conv_state)
+        .arg_ptr(input)
+        .arg_ptr(weight.weight)
+        .arg_ptr(bias_ptr)
+        .arg_ptr(output)
+        .arg_ptr(conv_state_intermediates)
+        .arg_u32(intermediate_stride_floats)
+        .arg_u32(d_inner)
+        .arg_u32(d_conv)
+        .arg_u32(seq_len)
+        .arg_u32(input_stride)
+        .arg_u32(output_stride)
+        .arg_u32(qk_channels)
+        .arg_u32(head_dim)
+        .arg_f32(l2_eps)
+        .launch(stream)
+}
+
 /// Multi-token conv1d sliding window update + SiLU for prefill.
 ///
 /// Processes `seq_len` tokens sequentially per channel in registers.

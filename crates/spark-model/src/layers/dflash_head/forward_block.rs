@@ -20,6 +20,7 @@ impl BlockDiffusionDraftHead {
         ctx: &ForwardContext,
         stream: u64,
         ctx_buffer: Option<(DevicePtr, usize)>,
+        ctx_kv_buffer: Option<(DevicePtr, usize, usize, usize)>,
     ) -> Result<Vec<u32>> {
         use crate::layers::ops;
 
@@ -31,6 +32,9 @@ impl BlockDiffusionDraftHead {
         let bf16 = 2usize;
         let inv_sqrt_d = 1.0f32 / (self.head_dim as f32).sqrt();
         let gpu = ctx.gpu;
+        let timing = std::env::var("ATLAS_DFLASH_TIMING").ok().as_deref() == Some("1");
+        let total_t0 = std::time::Instant::now();
+        let mut stage_t0 = total_t0;
 
         // Determine effective ctx_len: capped by the configured ctx_window
         // and the accumulator's actual fill. Use the LAST `eff_ctx` ctx
@@ -53,9 +57,13 @@ impl BlockDiffusionDraftHead {
             }
             None => (None, 0, 0),
         };
+        let (ctx_kv_base_ptr, ctx_kv_total, ctx_kv_slot_bytes, ctx_kv_layer_stride_bytes) =
+            match ctx_kv_buffer {
+                Some((p, n, slot, stride)) => (Some(p), n, slot, stride),
+                None => (None, 0, 0, 0),
+            };
         let n_attn = (eff_ctx + self.gamma) as u32;
-        let target_hidden_dim = self.target_layer_ids.len() * self.target_hidden_size;
-        let ctx_slot_bytes = target_hidden_dim * bf16;
+        let ctx_slot_bytes = self.hidden_size * bf16;
 
         // Debug dump gated by env var: prints first 10 BF16 floats of key
         // intermediates so a Python reference run on the same checkpoint
@@ -79,53 +87,21 @@ impl BlockDiffusionDraftHead {
             Ok(())
         };
 
-        // ── Step 0: fc projection of captured target hiddens ──
-        // For each of the `eff_ctx` most-recent ctx positions, run a GEMV
-        // through `self.fc` (input: 10240 BF16 → output: 2048 BF16) and
-        // then per-row RMSNorm through `self.hidden_norm`. Results land
-        // contiguously in `scratch.fc_proj` shaped `[eff_ctx, hidden]`.
+        // ── Step 0: stage cached projected ctx ──
+        // `propose()` lazily fills the per-sequence cache with
+        // hidden_norm(fc(target_hidden_stack[row])) and per-layer K/V.
+        // The hot path no longer needs to stage projected rows here.
         if let Some(base) = ctx_base_ptr {
-            // Walk the LAST `eff_ctx` slots of the accumulator.
             let start_slot = ctx_total.saturating_sub(eff_ctx);
-            // ATLAS_DFLASH_DEBUG_FORCE_PATTERN=1 overwrites the captured
-            // target_hidden_stack with a deterministic test pattern so a
-            // PyTorch reference run on the same input produces directly
-            // comparable intermediates. Pattern: row i, col j contains
-            // `0.01 * (i+1) * (j+1) / target_hidden` BF16. Mirrors
-            // `dflash_pytorch_reference.py:make_input_target_hidden_stack`.
-            let force_pattern = std::env::var("ATLAS_DFLASH_DEBUG_FORCE_PATTERN")
-                .ok()
-                .as_deref()
-                == Some("1");
-            if force_pattern && eff_ctx > 0 {
-                let n_rows = self.target_layer_ids.len();
-                let n_cols = self.target_hidden_size;
-                let mut bytes = Vec::with_capacity(n_rows * n_cols * 2);
-                for i in 0..n_rows {
-                    for j in 0..n_cols {
-                        let v = 0.01_f32 * ((i + 1) as f32) * ((j + 1) as f32) / (n_cols as f32);
-                        // f32 → bf16 (truncate-to-zero of low 16 bits).
-                        let bits = v.to_bits();
-                        let bf16_bits = (bits >> 16) as u16;
-                        bytes.extend_from_slice(&bf16_bits.to_le_bytes());
-                    }
-                }
-                gpu.copy_h2d(&bytes, base.offset(start_slot * ctx_slot_bytes))?;
-            }
-            // Dump the FIRST ctx slot's input target_hidden_stack (first 10 floats).
             if eff_ctx > 0 {
                 dump_bf16(
-                    "step0.input.target_hidden_stack[0]",
+                    "step0.fc_proj.cached[0]",
                     base.offset(start_slot * ctx_slot_bytes),
                     10,
                 )?;
             }
-            // ATLAS_DFLASH_DEBUG_DUMP_FULL=1: write the full 10240-element
-            // target_hidden_stack (one ctx slot) to /tmp/atlas_target_hidden.bin
-            // so a Python reference can run dflash.py forward on the same
-            // input and compare predicted draft tokens vs Atlas drafts.
-            // Also dumps last_token + drafter outputs separately for the
-            // bisect script. ONE-SHOT: writes only the first propose() call.
+            // ATLAS_DFLASH_DEBUG_DUMP_FULL=1: write the projected ctx window
+            // used by the drafter for parity/debug scripts.
             static FULL_DUMP_DONE: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if eff_ctx > 0
@@ -142,11 +118,11 @@ impl BlockDiffusionDraftHead {
                 let mut buf = vec![0u8; n_bytes];
                 gpu.synchronize(stream)?;
                 gpu.copy_d2h(base.offset(start_slot * ctx_slot_bytes), &mut buf)?;
-                if let Err(e) = std::fs::write("/tmp/atlas_target_hidden.bin", &buf) {
-                    tracing::warn!("DFLASH DUMP_FULL: target_hidden write failed: {e}");
+                if let Err(e) = std::fs::write("/tmp/atlas_projected_ctx.bin", &buf) {
+                    tracing::warn!("DFLASH DUMP_FULL: projected ctx write failed: {e}");
                 } else {
                     tracing::info!(
-                        "DFLASH DUMP_FULL: wrote {} bytes ({} ctx slots × {} BF16 elements) to /tmp/atlas_target_hidden.bin (last_token={}, position={}, eff_ctx={})",
+                        "DFLASH DUMP_FULL: wrote {} bytes ({} ctx slots × {} BF16 elements) to /tmp/atlas_projected_ctx.bin (last_token={}, position={}, eff_ctx={})",
                         n_bytes,
                         eff_ctx,
                         ctx_slot_bytes / 2,
@@ -157,39 +133,16 @@ impl BlockDiffusionDraftHead {
                 }
                 FULL_DUMP_DONE.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            for i in 0..eff_ctx {
-                let src_slot = base.offset((start_slot + i) * ctx_slot_bytes);
-                let dst_slot = self.scratch.fc_proj.offset(i * self.hidden_size * bf16);
-                ops::dense_gemv(
-                    gpu,
-                    self.kernels.dense_gemv,
-                    src_slot,
-                    &self.fc,
-                    dst_slot,
-                    h,
-                    target_hidden_dim as u32,
-                    stream,
-                )?;
-            }
-            if eff_ctx > 0 {
-                dump_bf16("step0.fc_proj.pre_norm[0]", self.scratch.fc_proj, 10)?;
-                ops::rms_norm(
-                    gpu,
-                    self.kernels.rms_norm,
-                    self.scratch.fc_proj,
-                    &self.hidden_norm,
-                    self.scratch.fc_proj,
-                    eff_ctx as u32,
-                    h,
-                    self.rms_norm_eps,
-                    stream,
-                )?;
-                dump_bf16(
-                    "step0.fc_proj.post_hidden_norm[0]",
-                    self.scratch.fc_proj,
-                    10,
-                )?;
-            }
+        }
+        if timing {
+            gpu.synchronize(stream)?;
+            tracing::info!(
+                "DFLASH timing forward_block.ctx_cache_us={} eff_ctx={} ctx_total={}",
+                stage_t0.elapsed().as_micros(),
+                eff_ctx,
+                ctx_total
+            );
+            stage_t0 = std::time::Instant::now();
         }
 
         // ── Step 1: build position ids ──
@@ -289,6 +242,15 @@ impl BlockDiffusionDraftHead {
                     .offset(eff_ctx * self.hidden_size * bf16),
             )?;
         }
+        if timing {
+            gpu.synchronize(stream)?;
+            tracing::info!(
+                "DFLASH timing forward_block.embed_pos_us={} n_attn={}",
+                stage_t0.elapsed().as_micros(),
+                n_attn
+            );
+            stage_t0 = std::time::Instant::now();
+        }
 
         // ── Step 3: 8 drafter layers ──
         //
@@ -309,8 +271,22 @@ impl BlockDiffusionDraftHead {
                 bf16,
                 inv_sqrt_d,
                 stream,
+                ctx_kv_base: ctx_kv_base_ptr,
+                ctx_kv_total,
+                ctx_kv_slot_bytes,
+                ctx_kv_layer_stride_bytes,
             };
             self.forward_block_layer(layer, &args, ctx, debug_dump)?;
+        }
+        if timing {
+            gpu.synchronize(stream)?;
+            tracing::info!(
+                "DFLASH timing forward_block.layers_us={} layers={} n_attn={}",
+                stage_t0.elapsed().as_micros(),
+                self.layers.len(),
+                n_attn
+            );
+            stage_t0 = std::time::Instant::now();
         }
         // Drop the original inline loop body — extracted to helper.
 
@@ -331,19 +307,95 @@ impl BlockDiffusionDraftHead {
             self.rms_norm_eps,
             stream,
         )?;
-        ops::dense_gemm(
-            gpu,
-            self.kernels.dense_gemm,
-            norm_noise,
-            &crate::weight_map::DenseWeight {
-                weight: self.lm_head_shared,
-            },
-            self.scratch.logits,
-            self.gamma as u32,
-            self.vocab_size as u32,
-            h,
-            stream,
-        )?;
+        // z-lab DFlash block semantics normally treat row 0 as the
+        // already-emitted token and rows 1..gamma-1 as speculative drafts.
+        // Keep a diagnostic switch for row-layout parity checks.
+        let row0_as_draft =
+            std::env::var("ATLAS_DFLASH_ROW0_AS_DRAFT").ok().as_deref() == Some("1");
+        let candidate_rows = if row0_as_draft {
+            self.gamma
+        } else {
+            self.gamma.saturating_sub(1)
+        };
+        if candidate_rows == 0 {
+            return Ok(Vec::new());
+        }
+        let norm_candidates = if row0_as_draft {
+            static LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!("DFlash row0-as-draft diagnostic active");
+            }
+            norm_noise
+        } else {
+            norm_noise.offset(self.hidden_size * bf16)
+        };
+        if let Some(ref lm_head_nvfp4) = self.lm_head_nvfp4 {
+            match candidate_rows {
+                2 => ops::w4a16_gemv_batch2(
+                    gpu,
+                    self.kernels.w4a16_gemv_batch2,
+                    norm_candidates,
+                    lm_head_nvfp4,
+                    self.scratch.logits,
+                    self.vocab_size as u32,
+                    h,
+                    stream,
+                )?,
+                3 => ops::w4a16_gemv_batch3(
+                    gpu,
+                    self.kernels.w4a16_gemv_batch3,
+                    norm_candidates,
+                    lm_head_nvfp4,
+                    self.scratch.logits,
+                    self.vocab_size as u32,
+                    h,
+                    stream,
+                )?,
+                _ => {
+                    if let Some(ref lm_head_nvfp4_t) = self.lm_head_nvfp4_t {
+                        ops::w4a16_gemm_n128_strided(
+                            gpu,
+                            self.kernels.w4a16_gemm_t_strided,
+                            norm_candidates,
+                            lm_head_nvfp4_t,
+                            self.scratch.logits,
+                            candidate_rows as u32,
+                            self.vocab_size as u32,
+                            h,
+                            self.lm_head_nvfp4_t_stride as u32,
+                            stream,
+                        )?
+                    } else {
+                        ops::w4a16_gemm(
+                            gpu,
+                            self.kernels.w4a16_gemm,
+                            norm_candidates,
+                            lm_head_nvfp4,
+                            self.scratch.logits,
+                            candidate_rows as u32,
+                            self.vocab_size as u32,
+                            h,
+                            stream,
+                        )?
+                    }
+                }
+            }
+        } else {
+            ops::dense_gemm(
+                gpu,
+                self.kernels.dense_gemm,
+                norm_candidates,
+                &crate::weight_map::DenseWeight {
+                    weight: self.lm_head_shared,
+                },
+                self.scratch.logits,
+                candidate_rows as u32,
+                self.vocab_size as u32,
+                h,
+                stream,
+            )?;
+        }
 
         // Optional full-stream dump after final norm (debug; before lm_head).
         if debug_dump {
@@ -354,8 +406,8 @@ impl BlockDiffusionDraftHead {
             dump_bf16("final.lm_head_shared[0..10]", self.lm_head_shared, 10)?;
         }
 
-        // ── Step 5: argmax per row → γ token ids ──
-        for i in 0..self.gamma {
+        // ── Step 5: argmax per candidate row → draft token ids ──
+        for i in 0..candidate_rows {
             let logits_row = self.scratch.logits.offset(i * self.vocab_size * bf16);
             let token_slot = self.scratch.draft_tokens_dev.offset(i * 4);
             ops::argmax_bf16(
@@ -367,14 +419,31 @@ impl BlockDiffusionDraftHead {
                 stream,
             )?;
         }
+        if timing {
+            gpu.synchronize(stream)?;
+            tracing::info!(
+                "DFLASH timing forward_block.head_argmax_us={} candidate_rows={} vocab={}",
+                stage_t0.elapsed().as_micros(),
+                candidate_rows,
+                self.vocab_size
+            );
+            stage_t0 = std::time::Instant::now();
+        }
         if debug_dump {
             dump_bf16("final.logits[noise0]", self.scratch.logits, 10)?;
         }
 
-        // ── Step 6: D2H γ × 4 bytes ──
-        let mut host_buf = vec![0u8; self.gamma * 4];
+        // ── Step 6: D2H candidate_rows × 4 bytes ──
+        let mut host_buf = vec![0u8; candidate_rows * 4];
         gpu.synchronize(stream)?;
         gpu.copy_d2h(self.scratch.draft_tokens_dev, &mut host_buf)?;
+        if timing {
+            tracing::info!(
+                "DFLASH timing forward_block.d2h_us={} total_us={}",
+                stage_t0.elapsed().as_micros(),
+                total_t0.elapsed().as_micros()
+            );
+        }
         let drafts: Vec<u32> = host_buf
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -391,7 +460,7 @@ impl BlockDiffusionDraftHead {
                 == Some("1")
         {
             tracing::info!(
-                "DFLASH DUMP_FULL drafts (γ={}, last_token={}, position={}, eff_ctx={}): {:?}",
+                "DFLASH DUMP_FULL candidate drafts (γ={}, last_token={}, position={}, eff_ctx={}): {:?}",
                 self.gamma,
                 last_token,
                 position,

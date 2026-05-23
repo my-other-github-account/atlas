@@ -17,7 +17,6 @@ impl Qwen3AttentionLayer {
             stream,
             h,
             eps,
-            bf16,
             hidden,
             residual,
             ..
@@ -85,45 +84,30 @@ impl Qwen3AttentionLayer {
                 stream,
             )?;
         } else {
-            // CONCURRENT-DECODE BUG (sibling of qwen3_ssm.rs:1102 fix):
-            // the per-seq hidden/residual stride must match the actual
-            // residual element size. When `use_fp32_residual()` is false
-            // (BF16 hidden — GB10 default via HARDWARE.toml
-            // ATLAS_HW_FP32_RESIDUAL=false), hardcoded `i * h * 4` would
-            // over-stride into the wrong batch slot for i>=1.
-            let residual_elem = if fwd.config.use_fp32_residual() {
-                4usize
-            } else {
-                2usize
-            };
-            for i in 0..n {
-                let hidden_i = hidden.offset(i * h * residual_elem);
-                let o_out_i = o_out.offset(i * h * bf16); // BF16 attn output
-                let residual_i = residual.offset(i * h * residual_elem);
-                let normed2 = fwd.buffers.norm_output().offset(i * h * bf16);
-                ops::residual_add_rms_norm(
-                    fwd.gpu,
-                    self.residual_add_rms_norm_k,
-                    hidden_i,
-                    o_out_i,
-                    &self.post_attn_norm,
-                    normed2,
-                    residual_i,
-                    1,
-                    h as u32,
-                    eps,
-                    stream,
-                )?;
-                let moe_out = self.ffn.forward(normed2, fwd, stream)?;
-                ops::residual_add(
-                    fwd.gpu,
-                    self.residual_add_k,
-                    hidden_i,
-                    moe_out,
-                    h as u32,
-                    stream,
-                )?;
-            }
+            let normed2 = fwd.buffers.norm_output();
+            ops::residual_add_rms_norm(
+                fwd.gpu,
+                self.residual_add_rms_norm_k,
+                hidden,
+                o_out,
+                &self.post_attn_norm,
+                normed2,
+                residual,
+                n as u32,
+                h as u32,
+                eps,
+                stream,
+            )?;
+            self.ffn.forward_batched(normed2, n, fwd, stream)?;
+            let moe_out = fwd.buffers.moe_output();
+            ops::residual_add(
+                fwd.gpu,
+                self.residual_add_k,
+                hidden,
+                moe_out,
+                (n * h) as u32,
+                stream,
+            )?;
         }
         Ok(())
     }

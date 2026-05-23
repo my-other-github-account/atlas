@@ -15,13 +15,16 @@ use super::{
     BlockDiffusionDraftHead, DflashKernels, DflashLayer, DflashQuantization, DflashScratch,
 };
 use crate::weight_loader::DflashWeights;
+use crate::weight_map::QuantizedWeight;
 
 impl BlockDiffusionDraftHead {
     pub fn from_weights(
         weights: DflashWeights,
         embed_tokens_shared: DevicePtr,
         lm_head_shared: DevicePtr,
+        lm_head_nvfp4: Option<QuantizedWeight>,
         target_hidden_size: usize,
+        target_vocab_size: usize,
         gamma: Option<usize>,
         window_size: Option<usize>,
         gpu: &dyn GpuBackend,
@@ -59,8 +62,31 @@ impl BlockDiffusionDraftHead {
         let num_q_heads = weights.config.num_attention_heads;
         let num_kv_heads = weights.config.num_key_value_heads;
         let head_dim = weights.config.head_dim;
-        let vocab_size = weights.config.vocab_size;
+        let drafter_vocab_size = weights.config.vocab_size;
+        let vocab_size = target_vocab_size;
         let gamma_val = gamma.unwrap_or(weights.config.block_size);
+        let layer_types = weights.config.layer_types.clone();
+        let use_sliding_window = weights.config.use_sliding_window;
+        let drafter_sliding_window = weights.config.sliding_window;
+        let sliding_window_layers = (0..num_layers)
+            .filter(|&idx| {
+                use_sliding_window
+                    && layer_types.get(idx).map(|s| s.as_str()) == Some("sliding_attention")
+            })
+            .count();
+        let use_lm_head_nvfp4 =
+            std::env::var("ATLAS_DFLASH_LM_HEAD_NVFP4").ok().as_deref() == Some("1");
+        let lm_head_nvfp4 = if use_lm_head_nvfp4 {
+            lm_head_nvfp4
+        } else {
+            None
+        };
+        let rope_uses_yarn = weights
+            .config
+            .rope_scaling
+            .as_ref()
+            .and_then(|scaling| scaling.rope_type.as_deref())
+            == Some("yarn");
 
         // Allocate the drafter's paged FP8 KV cache. One multi-layer cache,
         // sized for `max_seq_len + γ + 1` positions (prompt + γ drafts +
@@ -101,10 +127,23 @@ impl BlockDiffusionDraftHead {
                 .or_else(|_| gpu.kernel("residual_add", "bf16_residual_add"))?,
             dense_gemv: gpu.kernel("gemv", "dense_gemv_bf16")?,
             dense_gemm: gpu.kernel("gemm", "dense_gemm_bf16")?,
-            // Qwen3.6-DFlash uses yarn RoPE — confirmed in the drafter
-            // `config.json:rope_scaling.rope_type="yarn"`. Atlas's yarn
-            // kernel is `rope::rope_forward_yarn`.
-            rope_qwen3: gpu.kernel("rope", "rope_forward_yarn")?,
+            w4a16_gemm: gpu.kernel("w4a16", "w4a16_gemm")?,
+            w4a16_gemm_t: crate::layers::try_kernel(gpu, "w4a16", "w4a16_gemm_t"),
+            w4a16_gemm_t_strided: crate::layers::try_kernel(
+                gpu,
+                "w4a16",
+                "w4a16_gemm_t_strided",
+            ),
+            w4a16_gemv_batch2: gpu.kernel("w4a16_gemv", "w4a16_gemv_batch2")?,
+            w4a16_gemv_batch3: gpu.kernel("w4a16_gemv", "w4a16_gemv_batch3")?,
+            // The drafter checkpoint config is the source of truth for RoPE.
+            // Qwen3.6-DFlash v2 has `rope_scaling: null` and uses plain RoPE;
+            // older YaRN drafters route through the YaRN kernel.
+            rope_qwen3: if rope_uses_yarn {
+                gpu.kernel("rope", "rope_forward_yarn")?
+            } else {
+                gpu.kernel("rope", "rope_forward")?
+            },
             // FP8 KV cache writeback. Module name is the .cu stem
             // `reshape_and_cache`, function is `reshape_and_cache_flash_fp8`
             // (qwen3_attention/mod.rs:377-378 uses the same path).
@@ -138,6 +177,16 @@ impl BlockDiffusionDraftHead {
                          .cu file there."
                     )
                 })?,
+            prefill_attn_qkv: gpu
+                .kernel("inferspark_prefill_h128_qkv", "inferspark_prefill_h128_qkv")
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "{e}\n\nDFlash needs the HDIM=128 q-only attention \
+                         kernel (`inferspark_prefill_h128_qkv`) compiled for \
+                         this target. The kernel source lives at \
+                         `kernels/<hw>/common/inferspark_prefill_h128_qkv.cu`."
+                    )
+                })?,
         };
 
         // Per-step scratch buffers. BF16 = 2 bytes/element.
@@ -150,25 +199,23 @@ impl BlockDiffusionDraftHead {
         let bf16 = 2usize;
         let g = gamma_val;
         // Phase 2.5n: ctx_window controls how many captured target positions
-        // the drafter attends to per step. The drafter was trained over the
-        // FULL captured prefix (paper §A.1), but capping at γ=16 cripples it
-        // on prompts past a tiny window — Atlas's 6-10% acceptance vs the
-        // paper's 70% is dominated by this cap. Default raised to 512;
-        // ATLAS_DFLASH_CTX_WINDOW overrides at construction time.
+        // the drafter attends to per step. Use the configured DFlash
+        // `window_size` from MODEL.toml by default; ATLAS_DFLASH_CTX_WINDOW is
+        // retained only as an explicit diagnostic override.
         //
         // Memory cost: scratch buffers scale linearly with `n_attn = γ + cw`.
-        // At cw=512: stream_buf = 528 × 2048 × 2 = 2.1 MB; mlp_intermediate
-        // = 528 × 6144 × 2 = 6.3 MB; logits = 528 × 248320 × 2 = 257 MB
-        // (largest). Total scratch ~280 MB per head — affordable.
+        // At cw=4096: stream_buf = 4112 x 2048 x 2 = 16.8 MB; logits is the
+        // largest allocation, about 2.0 GB for the shared Qwen3.6 vocab.
+        let configured_ctx_window = window_size.unwrap_or(4096);
         let ctx_window: usize = std::env::var("ATLAS_DFLASH_CTX_WINDOW")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(512);
+            .unwrap_or(configured_ctx_window);
         tracing::info!(
-            "DFlash ctx_window = {} (set ATLAS_DFLASH_CTX_WINDOW to override; \
-             drafter trained on full captured prefix — larger is better, \
-             scratch grows linearly)",
-            ctx_window
+            "DFlash ctx_window = {} (configured window_size={}; \
+             ATLAS_DFLASH_CTX_WINDOW overrides for diagnostics)",
+            ctx_window,
+            configured_ctx_window,
         );
         let n_attn = g + ctx_window; // total attention slots
         let q_dim = num_q_heads * head_dim;
@@ -189,40 +236,71 @@ impl BlockDiffusionDraftHead {
             position_ids: gpu.alloc(n_attn * 4)?,
         };
 
-        // Pre-compute yarn inv_freq table for drafter RoPE. Mirrors the
-        // formula in `mistral_loader.rs:518-577`. Drafter config:
-        //   factor = 64.0, beta_fast = 32.0, beta_slow = 1.0,
-        //   original_max_position_embeddings = 4096
-        let rope_theta = 10_000_000.0f32; // drafter rope_theta
+        // Pre-compute the drafter RoPE inv_freq table from the drafter
+        // checkpoint config. Qwen3.6-DFlash v2 ships `rope_scaling: null`,
+        // which means plain RoPE. Do not inherit the target's long-context
+        // rotary settings here.
+        let rope_theta = weights.config.rope_theta;
         let rotary_dim = head_dim; // Qwen3.6-DFlash applies rope to full head_dim
-        let factor = 64.0f32;
-        let beta_fast = 32.0f32;
-        let beta_slow = 1.0f32;
-        let orig_max_pos = 4096.0f32;
         let dim_f = rotary_dim as f32;
         let n_pairs = rotary_dim / 2;
-        let find_correction_dim = |num_rot: f32| -> f32 {
-            (dim_f * (orig_max_pos / (num_rot * 2.0 * std::f32::consts::PI)).ln())
-                / (2.0 * rope_theta.ln())
-        };
-        let low = find_correction_dim(beta_fast).floor().max(0.0);
-        let high = find_correction_dim(beta_slow)
-            .ceil()
-            .min((rotary_dim - 1) as f32);
-        let ramp_denom = if (high - low).abs() < 1e-6 {
-            high - low + 0.001
-        } else {
-            high - low
-        };
         let mut inv_freq_table = vec![0.0f32; n_pairs];
         for j in 0..n_pairs {
-            let pos_freq = rope_theta.powf((2 * j) as f32 / dim_f);
-            let inv_freq_extrap = 1.0 / pos_freq;
-            let inv_freq_interp = 1.0 / (factor * pos_freq);
-            let ramp = ((j as f32 - low) / ramp_denom).clamp(0.0, 1.0);
-            let extrap_factor = 1.0 - ramp;
-            inv_freq_table[j] =
-                inv_freq_interp * (1.0 - extrap_factor) + inv_freq_extrap * extrap_factor;
+            inv_freq_table[j] = 1.0 / rope_theta.powf((2 * j) as f32 / dim_f);
+        }
+        if let Some(scaling) = weights.config.rope_scaling.as_ref() {
+            match scaling.rope_type.as_deref() {
+                Some("yarn") => {
+                    let factor = scaling.factor.unwrap_or(1.0);
+                    let beta_fast = scaling.beta_fast.unwrap_or(32.0);
+                    let beta_slow = scaling.beta_slow.unwrap_or(1.0);
+                    let orig_max_pos = scaling.original_max_position_embeddings.unwrap_or(4096.0);
+                    let find_correction_dim = |num_rot: f32| -> f32 {
+                        (dim_f * (orig_max_pos / (num_rot * 2.0 * std::f32::consts::PI)).ln())
+                            / (2.0 * rope_theta.ln())
+                    };
+                    let low = find_correction_dim(beta_fast).floor().max(0.0);
+                    let high = find_correction_dim(beta_slow)
+                        .ceil()
+                        .min((rotary_dim - 1) as f32);
+                    let ramp_denom = if (high - low).abs() < 1e-6 {
+                        high - low + 0.001
+                    } else {
+                        high - low
+                    };
+                    for j in 0..n_pairs {
+                        let pos_freq = rope_theta.powf((2 * j) as f32 / dim_f);
+                        let inv_freq_extrap = 1.0 / pos_freq;
+                        let inv_freq_interp = 1.0 / (factor * pos_freq);
+                        let ramp = ((j as f32 - low) / ramp_denom).clamp(0.0, 1.0);
+                        let extrap_factor = 1.0 - ramp;
+                        inv_freq_table[j] = inv_freq_interp * (1.0 - extrap_factor)
+                            + inv_freq_extrap * extrap_factor;
+                    }
+                    tracing::info!(
+                        "DFlash RoPE = YaRN from drafter config: theta={rope_theta}, \
+                         factor={factor}, beta_fast={beta_fast}, beta_slow={beta_slow}, \
+                         max_pos={orig_max_pos}, low_dim={low:.1}, high_dim={high:.1}",
+                    );
+                }
+                Some(other) => {
+                    tracing::warn!(
+                        "DFlash drafter config has unsupported rope_scaling.rope_type={other:?}; \
+                         falling back to plain RoPE (theta={rope_theta})"
+                    );
+                }
+                None => {
+                    tracing::warn!(
+                        "DFlash drafter config has rope_scaling without rope_type; \
+                         falling back to plain RoPE (theta={rope_theta})"
+                    );
+                }
+            }
+        } else {
+            tracing::info!(
+                "DFlash RoPE = plain from drafter config (rope_scaling=null), \
+                 theta={rope_theta}, pairs={n_pairs}",
+            );
         }
         let inv_freq_bytes: Vec<u8> = inv_freq_table
             .iter()
@@ -230,11 +308,45 @@ impl BlockDiffusionDraftHead {
             .collect();
         let yarn_inv_freq = gpu.alloc(inv_freq_bytes.len())?;
         gpu.copy_h2d(&inv_freq_bytes, yarn_inv_freq)?;
-        tracing::info!(
-            "DFlash yarn inv_freq: {} pairs, factor={factor}, beta_fast={beta_fast}, \
-             beta_slow={beta_slow}, max_pos={orig_max_pos}, low_dim={low:.1}, high_dim={high:.1}",
-            n_pairs,
-        );
+
+        let use_lm_head_t =
+            std::env::var("ATLAS_DFLASH_LM_HEAD_T").ok().as_deref() == Some("1");
+        let lm_head_nvfp4_t_stride = if use_lm_head_t {
+            target_vocab_size.div_ceil(128) * 128
+        } else {
+            0
+        };
+        let lm_head_nvfp4_t = if use_lm_head_t {
+            match lm_head_nvfp4 {
+                Some(ref w) if kernels.w4a16_gemm_t_strided.0 != 0 => {
+                    tracing::info!(
+                        "DFlash proposer transposed lm_head enabled: building padded coalesced NVFP4 copy for w4a16_gemm_t_strided (vocab={} stride={})",
+                        target_vocab_size,
+                        lm_head_nvfp4_t_stride
+                    );
+                    Some(w.transpose_for_gemm_padded(
+                        gpu,
+                        target_vocab_size,
+                        target_hidden_size,
+                        lm_head_nvfp4_t_stride,
+                    )?)
+                }
+                Some(_) => {
+                    tracing::warn!(
+                        "ATLAS_DFLASH_LM_HEAD_T=1 requested but w4a16_gemm_t_strided is unavailable; using canonical lm_head layout"
+                    );
+                    None
+                }
+                None => {
+                    tracing::warn!(
+                        "ATLAS_DFLASH_LM_HEAD_T=1 requested but DFlash NVFP4 lm_head sharing is disabled; using BF16/canonical path"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         let head = Self {
             num_layers,
@@ -244,7 +356,10 @@ impl BlockDiffusionDraftHead {
             num_kv_heads,
             head_dim,
             vocab_size,
-            draft_vocab_size: weights.config.draft_vocab_size.unwrap_or(vocab_size),
+            draft_vocab_size: weights
+                .config
+                .draft_vocab_size
+                .unwrap_or(drafter_vocab_size),
             gamma: gamma_val,
             mask_token_id,
             window_size,
@@ -253,6 +368,9 @@ impl BlockDiffusionDraftHead {
 
             embed_tokens_shared,
             lm_head_shared,
+            lm_head_nvfp4,
+            lm_head_nvfp4_t,
+            lm_head_nvfp4_t_stride,
             hidden_norm: weights.hidden_norm,
             norm: weights.norm,
             fc: weights.fc,
@@ -260,18 +378,32 @@ impl BlockDiffusionDraftHead {
             layers: weights
                 .layers
                 .into_iter()
-                .map(|l| DflashLayer {
-                    input_layernorm: l.input_layernorm,
-                    post_attention_layernorm: l.post_attention_layernorm,
-                    q_proj: l.q_proj,
-                    k_proj: l.k_proj,
-                    v_proj: l.v_proj,
-                    o_proj: l.o_proj,
-                    q_norm: l.q_norm,
-                    k_norm: l.k_norm,
-                    gate_proj: l.gate_proj,
-                    up_proj: l.up_proj,
-                    down_proj: l.down_proj,
+                .enumerate()
+                .map(|(idx, l)| {
+                    let layer_type = layer_types
+                        .get(idx)
+                        .map(|s| s.as_str())
+                        .unwrap_or("full_attention");
+                    let has_sliding_window =
+                        use_sliding_window && layer_type == "sliding_attention";
+                    DflashLayer {
+                        sliding_window: if has_sliding_window {
+                            drafter_sliding_window
+                        } else {
+                            None
+                        },
+                        input_layernorm: l.input_layernorm,
+                        post_attention_layernorm: l.post_attention_layernorm,
+                        q_proj: l.q_proj,
+                        k_proj: l.k_proj,
+                        v_proj: l.v_proj,
+                        o_proj: l.o_proj,
+                        q_norm: l.q_norm,
+                        k_norm: l.k_norm,
+                        gate_proj: l.gate_proj,
+                        up_proj: l.up_proj,
+                        down_proj: l.down_proj,
+                    }
                 })
                 .collect(),
             kv_cache: Mutex::new(kv_cache),
@@ -279,6 +411,7 @@ impl BlockDiffusionDraftHead {
             kernels,
             max_seq_len,
             yarn_inv_freq,
+            rope_uses_yarn,
             rope_theta,
             rotary_dim,
             rms_norm_eps: 1e-6,
@@ -288,7 +421,9 @@ impl BlockDiffusionDraftHead {
 
         tracing::info!(
             "BlockDiffusionDraftHead loaded: {} layers, hidden={}, intermediate={}, \
-             GQA {}/{}, head_dim={}, γ={}, vocab={}, mask_token_id={}, target_layers={:?}",
+             GQA {}/{}, head_dim={}, gamma={}, ctx_window={}, window_size={:?}, \
+             vocab={}, mask_token_id={}, target_layers={:?}, rope={}, \
+             sliding_window_layers={}/{}, sliding_window={:?}, lm_head_projection={}",
             head.num_layers,
             head.hidden_size,
             head.intermediate_size,
@@ -296,9 +431,20 @@ impl BlockDiffusionDraftHead {
             head.num_kv_heads,
             head.head_dim,
             head.gamma,
+            head.ctx_window,
+            head.window_size,
             head.vocab_size,
             head.mask_token_id,
             head.target_layer_ids,
+            if head.rope_uses_yarn { "yarn" } else { "plain" },
+            sliding_window_layers,
+            head.num_layers,
+            drafter_sliding_window,
+            if head.lm_head_nvfp4.is_some() {
+                "nvfp4"
+            } else {
+                "bf16"
+            },
         );
 
         Ok(head)

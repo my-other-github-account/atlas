@@ -103,6 +103,13 @@ pub struct TransformerModel {
     /// Layer indices to capture for DFlash. Empty when DFlash is disabled.
     /// Sourced from drafter's `dflash_config.target_layer_ids` at model build.
     pub(super) dflash_capture_layers: Vec<usize>,
+    /// Fixed staging buffer for K=gamma verifier hidden captures. During CUDA
+    /// graph replay the target writes capture-layer hiddens for all verified
+    /// rows here; after accept-prefix resolution the proposer state copies
+    /// only the committed rows into its variable per-sequence context cache.
+    pub(super) dflash_verify_hidden_save: Option<DevicePtr>,
+    /// Row capacity of `dflash_verify_hidden_save`.
+    pub(super) dflash_verify_hidden_rows: usize,
     /// Cached CUDA graphs for K=2 verification, **keyed by `seq.slot_idx`**.
     /// Same rationale as `decode_graph`: the captured graph has SSM
     /// h_state/conv_state pointers baked in as kernel arguments, so replay for

@@ -8,7 +8,7 @@
 //! down_proj → residual). Called once per drafter layer from
 //! `forward_block`'s Step 3 loop.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use super::{BlockDiffusionDraftHead, DflashLayer};
 use crate::layer::ForwardContext;
@@ -28,6 +28,10 @@ pub(super) struct LayerArgs {
     pub bf16: usize,
     pub inv_sqrt_d: f32,
     pub stream: u64,
+    pub ctx_kv_base: Option<spark_runtime::gpu::DevicePtr>,
+    pub ctx_kv_total: usize,
+    pub ctx_kv_slot_bytes: usize,
+    pub ctx_kv_layer_stride_bytes: usize,
 }
 
 impl BlockDiffusionDraftHead {
@@ -53,8 +57,23 @@ impl BlockDiffusionDraftHead {
             bf16,
             inv_sqrt_d,
             stream,
+            ctx_kv_base,
+            ctx_kv_total,
+            ctx_kv_slot_bytes,
+            ctx_kv_layer_stride_bytes,
         } = *args;
         let gpu = ctx.gpu;
+        let gamma = self.gamma as u32;
+        let noise_h_offset = eff_ctx * self.hidden_size * bf16;
+        let noise_q_offset = eff_ctx * q_dim as usize * bf16;
+        let noise_kv_offset = eff_ctx * kv_dim as usize * bf16;
+        let stream_noise = self.scratch.stream_buf.offset(noise_h_offset);
+        let norm_noise = self.scratch.norm_buf.offset(noise_h_offset);
+        let q_noise = self.scratch.q_buf.offset(noise_q_offset);
+        let k_noise = self.scratch.k_buf.offset(noise_kv_offset);
+        let v_noise = self.scratch.v_buf.offset(noise_kv_offset);
+        let attn_noise = self.scratch.attn_out.offset(noise_q_offset);
+        let stream_acc_noise = self.scratch.stream_acc.offset(noise_h_offset);
 
         let dump_bf16 = |label: &str, ptr: spark_runtime::gpu::DevicePtr, n: usize| -> Result<()> {
             if !debug_dump {
@@ -73,28 +92,36 @@ impl BlockDiffusionDraftHead {
             tracing::info!("DFLASH DUMP {label} [{n}]: {:?}", &vals);
             Ok(())
         };
+        let dump_this_layer = layer_idx == 0
+            || (debug_dump
+                && std::env::var("ATLAS_DFLASH_DEBUG_DUMP_LAYERS")
+                    .ok()
+                    .as_deref()
+                    == Some("1"));
 
-        // 3a. input_layernorm.
+        // 3a. input_layernorm for the γ noise/query rows. Ctx rows only
+        // supply K/V from fc_proj below; their transformer outputs are not
+        // consumed by later layers in this implementation.
         ops::rms_norm(
             gpu,
             self.kernels.rms_norm,
-            self.scratch.stream_buf,
+            stream_noise,
             &layer.input_layernorm,
-            self.scratch.norm_buf,
-            n_attn,
+            norm_noise,
+            gamma,
             h,
             self.rms_norm_eps,
             stream,
         )?;
 
-        // 3b. q/k/v projections from norm_buf (n_attn rows).
+        // 3b. q/k/v projections for the γ noise/query rows.
         ops::dense_gemm(
             gpu,
             self.kernels.dense_gemm,
-            self.scratch.norm_buf,
+            norm_noise,
             &layer.q_proj,
-            self.scratch.q_buf,
-            n_attn,
+            q_noise,
+            gamma,
             q_dim,
             h,
             stream,
@@ -102,10 +129,10 @@ impl BlockDiffusionDraftHead {
         ops::dense_gemm(
             gpu,
             self.kernels.dense_gemm,
-            self.scratch.norm_buf,
+            norm_noise,
             &layer.k_proj,
-            self.scratch.k_buf,
-            n_attn,
+            k_noise,
+            gamma,
             kv_dim,
             h,
             stream,
@@ -113,70 +140,47 @@ impl BlockDiffusionDraftHead {
         ops::dense_gemm(
             gpu,
             self.kernels.dense_gemm,
-            self.scratch.norm_buf,
+            norm_noise,
             &layer.v_proj,
-            self.scratch.v_buf,
-            n_attn,
+            v_noise,
+            gamma,
             kv_dim,
             h,
             stream,
         )?;
 
-        // 3b'. Ctx K/V override (skip input_layernorm; project fc_proj
-        // directly through layer.k_proj/v_proj for ctx slots).
+        // 3b'. Ctx K/V override from the per-sequence precomputed cache.
         if eff_ctx > 0 {
-            ops::dense_gemm(
-                gpu,
-                self.kernels.dense_gemm,
-                self.scratch.fc_proj,
-                &layer.k_proj,
-                self.scratch.k_buf,
-                eff_ctx as u32,
-                kv_dim,
-                h,
-                stream,
-            )?;
-            ops::dense_gemm(
-                gpu,
-                self.kernels.dense_gemm,
-                self.scratch.fc_proj,
-                &layer.v_proj,
-                self.scratch.v_buf,
-                eff_ctx as u32,
-                kv_dim,
-                h,
-                stream,
-            )?;
-            // Force ctx-slot Q to zeros — Q-side ctx contributes nothing
-            // meaningful (gets discarded at lm_head extraction).
-            gpu.memset(self.scratch.q_buf, 0, eff_ctx * q_dim as usize * bf16)?;
+            let base = ctx_kv_base
+                .ok_or_else(|| anyhow::anyhow!("DFlash ctx K/V cache missing"))?;
+            if ctx_kv_total < eff_ctx {
+                bail!("DFlash ctx K/V cache shorter than requested ctx window");
+            }
+            let start_slot = ctx_kv_total - eff_ctx;
+            let layer_base = base.offset(layer_idx * ctx_kv_layer_stride_bytes);
+            let k_src = layer_base.offset(start_slot * ctx_kv_slot_bytes);
+            let v_src = layer_base.offset(
+                self.max_seq_len * ctx_kv_slot_bytes + start_slot * ctx_kv_slot_bytes,
+            );
+            gpu.copy_d2d_async(k_src, self.scratch.k_buf, eff_ctx * ctx_kv_slot_bytes, stream)?;
+            gpu.copy_d2d_async(v_src, self.scratch.v_buf, eff_ctx * ctx_kv_slot_bytes, stream)?;
         }
 
-        if layer_idx == 0 {
-            dump_bf16("layer0.k_buf[ctx0].pre_k_norm", self.scratch.k_buf, 10)?;
-            dump_bf16("layer0.v_buf[ctx0]", self.scratch.v_buf, 10)?;
-            let noise_q_offset = eff_ctx * q_dim as usize * bf16;
-            let noise_k_offset = eff_ctx * kv_dim as usize * bf16;
-            dump_bf16(
-                "layer0.q_buf[noise0].pre_q_norm",
-                self.scratch.q_buf.offset(noise_q_offset),
-                10,
-            )?;
-            dump_bf16(
-                "layer0.k_buf[noise0].pre_k_norm",
-                self.scratch.k_buf.offset(noise_k_offset),
-                10,
-            )?;
+        if dump_this_layer {
+            dump_bf16(&format!("layer{layer_idx}.k_buf[ctx0].pre_k_norm"), self.scratch.k_buf, 10)?;
+            dump_bf16(&format!("layer{layer_idx}.v_buf[ctx0]"), self.scratch.v_buf, 10)?;
+            dump_bf16(&format!("layer{layer_idx}.q_buf[noise0].pre_q_norm"), q_noise, 10)?;
+            dump_bf16(&format!("layer{layer_idx}.k_buf[noise0].pre_k_norm"), k_noise, 10)?;
         }
 
         // 3c. q_norm / k_norm — per-head RMSNorm over head_dim slices.
         ops::rms_norm(
             gpu,
             self.kernels.rms_norm,
-            self.scratch.q_buf,
+            q_noise,
             &layer.q_norm,
-            self.scratch.q_buf,
-            n_attn * self.num_q_heads as u32,
+            q_noise,
+            gamma * self.num_q_heads as u32,
             self.head_dim as u32,
             self.rms_norm_eps,
             stream,
@@ -184,101 +188,107 @@ impl BlockDiffusionDraftHead {
         ops::rms_norm(
             gpu,
             self.kernels.rms_norm,
-            self.scratch.k_buf,
+            k_noise,
             &layer.k_norm,
-            self.scratch.k_buf,
-            n_attn * self.num_kv_heads as u32,
+            k_noise,
+            gamma * self.num_kv_heads as u32,
             self.head_dim as u32,
             self.rms_norm_eps,
             stream,
         )?;
-        if layer_idx == 0 {
-            dump_bf16("layer0.k_buf[ctx0].post_k_norm", self.scratch.k_buf, 10)?;
-            let noise_q_offset = eff_ctx * q_dim as usize * bf16;
-            let noise_k_offset = eff_ctx * kv_dim as usize * bf16;
-            dump_bf16(
-                "layer0.q_buf[noise0].post_q_norm",
-                self.scratch.q_buf.offset(noise_q_offset),
-                10,
-            )?;
-            dump_bf16(
-                "layer0.k_buf[noise0].post_k_norm",
-                self.scratch.k_buf.offset(noise_k_offset),
-                10,
-            )?;
+        if dump_this_layer {
+            dump_bf16(&format!("layer{layer_idx}.k_buf[ctx0].post_k_norm"), self.scratch.k_buf, 10)?;
+            dump_bf16(&format!("layer{layer_idx}.q_buf[noise0].post_q_norm"), q_noise, 10)?;
+            dump_bf16(&format!("layer{layer_idx}.k_buf[noise0].post_k_norm"), k_noise, 10)?;
         }
 
-        // 3d. yarn RoPE — n_attn positions.
-        ops::rope_yarn(
-            gpu,
-            self.kernels.rope_qwen3,
-            self.scratch.q_buf,
-            self.scratch.k_buf,
-            self.scratch.position_ids,
-            n_attn,
-            self.num_q_heads as u32,
-            self.num_kv_heads as u32,
-            self.head_dim as u32,
-            self.rotary_dim as u32,
-            self.yarn_inv_freq,
-            self.rope_theta,
-            stream,
-        )?;
-        if layer_idx == 0 {
-            let noise_q_offset = eff_ctx * q_dim as usize * bf16;
-            let noise_k_offset = eff_ctx * kv_dim as usize * bf16;
-            dump_bf16(
-                "layer0.q_buf[noise0].post_rope",
-                self.scratch.q_buf.offset(noise_q_offset),
-                10,
+        // 3d. RoPE for the DFlash drafter, driven by the drafter checkpoint
+        // config rather than target-model rotary settings.
+        if self.rope_uses_yarn {
+            ops::rope_yarn(
+                gpu,
+                self.kernels.rope_qwen3,
+                q_noise,
+                k_noise,
+                self.scratch.position_ids.offset(eff_ctx * 4),
+                gamma,
+                self.num_q_heads as u32,
+                self.num_kv_heads as u32,
+                self.head_dim as u32,
+                self.rotary_dim as u32,
+                self.yarn_inv_freq,
+                self.rope_theta,
+                stream,
             )?;
-            dump_bf16(
-                "layer0.k_buf[noise0].post_rope",
-                self.scratch.k_buf.offset(noise_k_offset),
-                10,
+        } else {
+            ops::rope(
+                gpu,
+                self.kernels.rope_qwen3,
+                q_noise,
+                k_noise,
+                self.scratch.position_ids.offset(eff_ctx * 4),
+                gamma,
+                self.num_q_heads as u32,
+                self.num_kv_heads as u32,
+                self.head_dim as u32,
+                self.rotary_dim as u32,
+                self.rope_theta,
+                stream,
             )?;
-            dump_bf16("layer0.k_buf[ctx0].post_rope", self.scratch.k_buf, 10)?;
+        }
+        if dump_this_layer {
+            dump_bf16(&format!("layer{layer_idx}.q_buf[noise0].post_rope"), q_noise, 10)?;
+            dump_bf16(&format!("layer{layer_idx}.k_buf[noise0].post_rope"), k_noise, 10)?;
+            dump_bf16(&format!("layer{layer_idx}.k_buf[ctx0].post_rope"), self.scratch.k_buf, 10)?;
         }
 
-        // 3e. attention — non-causal, q_len = kv_len = n_attn.
-        ops::prefill_attention(
+        // 3e. attention. DFlash is non-causal inside the gamma block even
+        // for sliding-attention drafter layers; the sliding_window argument
+        // only limits old ctx keys. This matches the z-lab Qwen3DFlash
+        // reference, where self.is_causal=false and sliding_window is passed
+        // separately.
+        let sliding_window = layer.sliding_window.unwrap_or(0) as u32;
+        let causal = false;
+        if debug_dump && sliding_window > 0 {
+            tracing::info!(
+                "DFlash SWA attention non-causal sliding-window path active: layer={layer_idx} sliding_window={sliding_window}"
+            );
+        }
+        ops::prefill_attention_qkv(
             gpu,
-            self.kernels.prefill_attn,
-            self.scratch.q_buf,
+            self.kernels.prefill_attn_qkv,
+            q_noise,
             self.scratch.k_buf,
             self.scratch.v_buf,
-            self.scratch.attn_out,
+            attn_noise,
+            gamma,
             n_attn,
-            1,
+            eff_ctx as u32,
             self.num_q_heads as u32,
             self.num_kv_heads as u32,
             self.head_dim as u32,
             inv_sqrt_d,
-            false,
-            0,
+            causal,
+            sliding_window,
             stream,
         )?;
-        if layer_idx == 0 {
-            let noise_q_offset = eff_ctx * q_dim as usize * bf16;
+        if dump_this_layer {
+            dump_bf16(&format!("layer{layer_idx}.attn_out[noise0]"), attn_noise, 10)?;
             dump_bf16(
-                "layer0.attn_out[noise0]",
-                self.scratch.attn_out.offset(noise_q_offset),
+                &format!("layer{layer_idx}.attn_out[noise0][1000..1010]"),
+                attn_noise.offset(1000 * bf16),
                 10,
             )?;
             dump_bf16(
-                "layer0.attn_out[noise0][1000..1010]",
-                self.scratch.attn_out.offset(noise_q_offset + 1000 * bf16),
-                10,
-            )?;
-            dump_bf16(
-                "layer0.attn_out[noise0][4086..4096]",
-                self.scratch.attn_out.offset(noise_q_offset + 4086 * bf16),
+                &format!("layer{layer_idx}.attn_out[noise0][4086..4096]"),
+                attn_noise.offset(4086 * bf16),
                 10,
             )?;
             // ATLAS_DFLASH_DEBUG_DUMP_FULL=1: write the FULL 4096-element
             // attn_out[noise0] row to /tmp/atlas_attn_out.bin so PyTorch
             // can run o_proj on the exact same bytes.
-            if std::env::var("ATLAS_DFLASH_DEBUG_DUMP_FULL")
+            if layer_idx == 0
+                && std::env::var("ATLAS_DFLASH_DEBUG_DUMP_FULL")
                 .ok()
                 .as_deref()
                 == Some("1")
@@ -286,7 +296,7 @@ impl BlockDiffusionDraftHead {
                 let n_bytes = q_dim as usize * bf16;
                 let mut buf = vec![0u8; n_bytes];
                 gpu.synchronize(stream)?;
-                gpu.copy_d2h(self.scratch.attn_out.offset(noise_q_offset), &mut buf)?;
+                gpu.copy_d2h(attn_noise, &mut buf)?;
                 std::fs::write("/tmp/atlas_attn_out.bin", &buf)
                     .map_err(|e| anyhow::anyhow!("write attn_out dump: {e}"))?;
                 tracing::info!(
@@ -296,31 +306,31 @@ impl BlockDiffusionDraftHead {
             }
         }
 
-        // 3f. o_proj.
+        // 3f. o_proj for γ noise/query rows only.
         ops::dense_gemm(
             gpu,
             self.kernels.dense_gemm,
-            self.scratch.attn_out,
+            attn_noise,
             &layer.o_proj,
-            self.scratch.stream_acc,
-            n_attn,
+            stream_acc_noise,
+            gamma,
             h,
             q_dim,
             stream,
         )?;
-        if layer_idx == 0 {
-            let noise_offset = eff_ctx * self.hidden_size * bf16;
+        if dump_this_layer {
             dump_bf16(
-                "layer0.stream_acc[noise0].post_o_proj",
-                self.scratch.stream_acc.offset(noise_offset),
+                &format!("layer{layer_idx}.stream_acc[noise0].post_o_proj"),
+                stream_acc_noise,
                 10,
             )?;
             dump_bf16(
-                "layer0.stream_buf[noise0].pre_residual",
-                self.scratch.stream_buf.offset(noise_offset),
+                &format!("layer{layer_idx}.stream_buf[noise0].pre_residual"),
+                stream_noise,
                 10,
             )?;
-            if std::env::var("ATLAS_DFLASH_DEBUG_DUMP_FULL")
+            if layer_idx == 0
+                && std::env::var("ATLAS_DFLASH_DEBUG_DUMP_FULL")
                 .ok()
                 .as_deref()
                 == Some("1")
@@ -328,51 +338,50 @@ impl BlockDiffusionDraftHead {
                 let n_bytes = self.hidden_size * bf16;
                 let mut buf = vec![0u8; n_bytes];
                 gpu.synchronize(stream)?;
-                gpu.copy_d2h(self.scratch.stream_acc.offset(noise_offset), &mut buf)?;
+                gpu.copy_d2h(stream_acc_noise, &mut buf)?;
                 std::fs::write("/tmp/atlas_o_proj_out.bin", &buf)
                     .map_err(|e| anyhow::anyhow!("write o_proj_out: {e}"))?;
             }
         }
 
-        // 3g. residual: stream_buf += stream_acc (n_attn rows).
+        // 3g. residual: stream_buf += stream_acc (γ noise/query rows).
         ops::residual_add(
             gpu,
             self.kernels.residual_add,
-            self.scratch.stream_buf,
-            self.scratch.stream_acc,
-            n_attn * h,
+            stream_noise,
+            stream_acc_noise,
+            gamma * h,
             stream,
         )?;
-        if layer_idx == 0 {
-            let noise_offset = eff_ctx * self.hidden_size * bf16;
+        if dump_this_layer {
             dump_bf16(
-                "layer0.stream_buf[noise0].post_attn_residual",
-                self.scratch.stream_buf.offset(noise_offset),
+                &format!("layer{layer_idx}.stream_buf[noise0].post_attn_residual"),
+                stream_noise,
                 10,
             )?;
         }
 
-        // 3h. post_attention_layernorm.
+        // 3h. post_attention_layernorm for γ noise/query rows.
         ops::rms_norm(
             gpu,
             self.kernels.rms_norm,
-            self.scratch.stream_buf,
+            stream_noise,
             &layer.post_attention_layernorm,
-            self.scratch.norm_buf,
-            n_attn,
+            norm_noise,
+            gamma,
             h,
             self.rms_norm_eps,
             stream,
         )?;
 
-        // 3i. MLP: gate + up.
+        // 3i. MLP: gate + up for γ noise/query rows.
         ops::dense_gemm(
             gpu,
             self.kernels.dense_gemm,
-            self.scratch.norm_buf,
+            norm_noise,
             &layer.gate_proj,
             self.scratch.mlp_intermediate,
-            n_attn,
+            gamma,
             inter,
             h,
             stream,
@@ -380,10 +389,10 @@ impl BlockDiffusionDraftHead {
         ops::dense_gemm(
             gpu,
             self.kernels.dense_gemm,
-            self.scratch.norm_buf,
+            norm_noise,
             &layer.up_proj,
             self.scratch.mlp_up,
-            n_attn,
+            gamma,
             inter,
             h,
             stream,
@@ -396,39 +405,34 @@ impl BlockDiffusionDraftHead {
             self.scratch.mlp_intermediate,
             self.scratch.mlp_up,
             self.scratch.mlp_intermediate,
-            n_attn * inter,
+            gamma * inter,
             stream,
         )?;
 
-        // 3k. down_proj.
+        // 3k. down_proj for γ noise/query rows.
         ops::dense_gemm(
             gpu,
             self.kernels.dense_gemm,
             self.scratch.mlp_intermediate,
             &layer.down_proj,
-            self.scratch.stream_acc,
-            n_attn,
+            stream_acc_noise,
+            gamma,
             h,
             inter,
             stream,
         )?;
 
-        // 3l. residual.
+        // 3l. residual for γ noise/query rows.
         ops::residual_add(
             gpu,
             self.kernels.residual_add,
-            self.scratch.stream_buf,
-            self.scratch.stream_acc,
-            n_attn * h,
+            stream_noise,
+            stream_acc_noise,
+            gamma * h,
             stream,
         )?;
-        if layer_idx == 0 {
-            let noise_offset = eff_ctx * self.hidden_size * bf16;
-            dump_bf16(
-                "layer0.stream_buf[noise0].post_layer",
-                self.scratch.stream_buf.offset(noise_offset),
-                10,
-            )?;
+        if dump_this_layer {
+            dump_bf16(&format!("layer{layer_idx}.stream_buf[noise0].post_layer"), stream_noise, 10)?;
         }
 
         Ok(())

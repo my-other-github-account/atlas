@@ -50,12 +50,6 @@ impl TransformerModel {
         let stream = self.gpu.default_stream();
         let h = self.config.hidden_size;
         let bf16 = 2usize;
-        let fp32 = if self.config.use_fp32_residual() {
-            4usize
-        } else {
-            2usize
-        };
-
         // F62 (2026-04-27): SpecMamba dual-buffer pre-verify copy.
         self.pre_verify_copy_async(seq)?;
 
@@ -66,10 +60,25 @@ impl TransformerModel {
 
         // ── Phase 1: Pre-graph (varies per step, NOT captured) ──
 
-        // 1a. Embed K tokens
-        for t in 0..k {
-            self.embed(tokens[t], hidden.offset(t * h * fp32), stream)?;
-        }
+        // 1a. Embed K tokens in one launch. This pre-graph phase runs on
+        // every DFlash verify step, so avoid K individual D2D copies and
+        // scale launches.
+        let token_bytes =
+            unsafe { std::slice::from_raw_parts(tokens.as_ptr() as *const u8, k * 4) };
+        let token_ids_dev = self.buffers.scratch();
+        self.gpu
+            .copy_h2d_async(token_bytes, token_ids_dev, stream)?;
+        ops::batched_embed(
+            self.gpu.as_ref(),
+            self.batched_embed_kernel,
+            token_ids_dev,
+            self.embed_tokens.weight,
+            hidden,
+            k as u32,
+            h as u32,
+            stream,
+        )?;
+        self.scale_embeddings(hidden, k, stream)?;
 
         // 1b. Allocate KV blocks for all K positions
         let bs = kv_cache.block_size();
@@ -226,6 +235,7 @@ impl TransformerModel {
                         stream,
                     )?;
                 }
+                self.try_dflash_stage_verify_capture_layer(layer_idx, k, stream)?;
             }
 
             // Final norm [K, H]

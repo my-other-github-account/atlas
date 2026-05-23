@@ -349,6 +349,7 @@ pub(super) fn load_layers_impl(
             gate_proj,
             up_proj,
             down_proj,
+            transposed: None,
         };
         let bf16_mlp_weights = build_bf16_mlp(store, &lp, bf16_mlp, config, gpu, h)?;
         gpu.synchronize(stream)?;

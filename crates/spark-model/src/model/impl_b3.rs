@@ -225,6 +225,253 @@ impl TransformerModel {
         Ok(())
     }
 
+    /// Stage DFlash capture-layer hiddens for all rows in a K=gamma verify.
+    /// The destination is fixed, so this can run inside CUDA graph capture.
+    /// After verifier acceptance is known, `append_staged_dflash_verify_context`
+    /// copies only the committed prefix into the per-sequence context cache.
+    pub(super) fn try_dflash_stage_verify_capture_layer(
+        &self,
+        layer_idx: usize,
+        k: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let dst = match self.dflash_verify_hidden_save {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        if let Some(ref c) = self.comm
+            && c.rank() != 0
+        {
+            return Ok(());
+        }
+        let slot = match self
+            .dflash_capture_layers
+            .iter()
+            .position(|&l| l == layer_idx)
+        {
+            Some(s) => s,
+            None => return Ok(()),
+        };
+        let rows = k.min(self.dflash_verify_hidden_rows);
+        let h = self.config.hidden_size;
+        let bf16 = 2usize;
+        let n_capture = self.dflash_capture_layers.len();
+        let src_base = self.buffers.hidden_states();
+        for t in 0..rows {
+            let src = src_base.offset(t * h * bf16);
+            let dst_offset = t * n_capture * h * bf16 + slot * h * bf16;
+            self.gpu
+                .copy_d2d_async(src, dst.offset(dst_offset), h * bf16, stream)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn try_dflash_capture_verify_rows(
+        &self,
+        layer_idx: usize,
+        k: usize,
+        stream: u64,
+    ) -> Result<()> {
+        self.try_dflash_stage_verify_capture_layer(layer_idx, k, stream)
+    }
+
+    pub(super) fn mark_dflash_verify_capture_valid(&self, _k: usize) {}
+
+    pub(super) fn save_dflash_hidden_from_verify_row(
+        &self,
+        token_idx: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let dst = match self.dflash_hidden_save {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        let src = match self.dflash_verify_hidden_save {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        if let Some(ref c) = self.comm
+            && c.rank() != 0
+        {
+            return Ok(());
+        }
+        if token_idx >= self.dflash_verify_hidden_rows {
+            return Ok(());
+        }
+        let h = self.config.hidden_size;
+        let bf16 = 2usize;
+        let n_capture = self.dflash_capture_layers.len();
+        let slot_bytes = n_capture * h * bf16;
+        self.gpu.copy_d2d_async(
+            src.offset(token_idx * slot_bytes),
+            dst,
+            slot_bytes,
+            stream,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn append_dflash_latest_decode_row(
+        &self,
+        seq: &mut crate::traits::SequenceState,
+        stream: u64,
+    ) -> Result<()> {
+        let src = match self.dflash_hidden_save {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        if let Some(ref c) = self.comm
+            && c.rank() != 0
+        {
+            return Ok(());
+        }
+        let dstate = match seq.proposer_state.as_mut() {
+            Some(ps) => match ps
+                .as_any_mut()
+                .downcast_mut::<crate::layers::DflashProposerState>()
+            {
+                Some(s) => s,
+                None => return Ok(()),
+            },
+            None => return Ok(()),
+        };
+        if dstate.ctx_len >= dstate.max_ctx_len {
+            return Ok(());
+        }
+        if dstate.ctx_len + 1 != seq.seq_len {
+            return Ok(());
+        }
+        let dst = dstate
+            .ctx_hidden_acc
+            .offset(dstate.ctx_len * dstate.ctx_slot_bytes);
+        self.gpu
+            .copy_d2d_async(src, dst, dstate.ctx_slot_bytes, stream)?;
+        dstate.ctx_len += 1;
+        Ok(())
+    }
+
+    pub(super) fn append_dflash_committed_verify_rows(
+        &self,
+        seq: &mut crate::traits::SequenceState,
+        committed_rows: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let src = match self.dflash_verify_hidden_save {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        if let Some(ref c) = self.comm
+            && c.rank() != 0
+        {
+            return Ok(());
+        }
+        let dstate = match seq.proposer_state.as_mut() {
+            Some(ps) => match ps
+                .as_any_mut()
+                .downcast_mut::<crate::layers::DflashProposerState>()
+            {
+                Some(s) => s,
+                None => return Ok(()),
+            },
+            None => return Ok(()),
+        };
+        let h = self.config.hidden_size;
+        let bf16 = 2usize;
+        let n_capture = self.dflash_capture_layers.len();
+        let slot_bytes = n_capture * h * bf16;
+        if dstate.ctx_slot_bytes != slot_bytes {
+            bail!("DFlash committed verifier context slot size mismatch");
+        }
+        let append_start = dstate.ctx_len;
+        let rows = committed_rows
+            .min(self.dflash_verify_hidden_rows)
+            .min(dstate.max_ctx_len.saturating_sub(append_start));
+        if rows == 0 {
+            return Ok(());
+        }
+        self.gpu.copy_d2d_async(
+            src,
+            dstate
+                .ctx_hidden_acc
+                .offset(append_start * dstate.ctx_slot_bytes),
+            rows * slot_bytes,
+            stream,
+        )?;
+        dstate.ctx_len = append_start + rows;
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if rows > 0 && !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                "DFlash committed verifier ctx carry active: committed_rows={} capture_layers={}",
+                rows,
+                n_capture
+            );
+        }
+        Ok(())
+    }
+
+    /// Tentatively append all staged K=gamma verifier rows into DFlash
+    /// proposer context. `after_verify` trims this to row0 + accepted drafts.
+    pub(super) fn append_staged_dflash_verify_context(
+        &self,
+        seq: &mut crate::traits::SequenceState,
+        k: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let src = match self.dflash_verify_hidden_save {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        if let Some(ref c) = self.comm
+            && c.rank() != 0
+        {
+            return Ok(());
+        }
+        let dstate = match seq.proposer_state.as_mut() {
+            Some(ps) => match ps
+                .as_any_mut()
+                .downcast_mut::<crate::layers::DflashProposerState>()
+            {
+                Some(s) => s,
+                None => return Ok(()),
+            },
+            None => return Ok(()),
+        };
+        let h = self.config.hidden_size;
+        let bf16 = 2usize;
+        let n_capture = self.dflash_capture_layers.len();
+        let slot_bytes = n_capture * h * bf16;
+        if dstate.ctx_slot_bytes != slot_bytes {
+            bail!("DFlash verifier context slot size mismatch");
+        }
+        let append_start = dstate.ctx_len;
+        let rows = k
+            .min(self.dflash_verify_hidden_rows)
+            .min(dstate.max_ctx_len.saturating_sub(append_start));
+        if rows == 0 {
+            return Ok(());
+        }
+        self.gpu.copy_d2d_async(
+            src,
+            dstate
+                .ctx_hidden_acc
+                .offset(append_start * dstate.ctx_slot_bytes),
+            rows * slot_bytes,
+            stream,
+        )?;
+        dstate.pending_ctx_start = append_start;
+        dstate.pending_ctx_rows = rows;
+        dstate.ctx_len = append_start + rows;
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                "DFlash K=gamma verifier hidden carry active: staged_rows={} capture_layers={}",
+                rows,
+                n_capture
+            );
+        }
+        Ok(())
+    }
+
     /// DFlash 5-layer hidden capture. Called inside each per-layer loop after
     /// `layer.decode(...)` returns. No-op when DFlash is disabled (the buffer
     /// is `None`) or when `layer_idx` is not in `dflash_capture_layers`.

@@ -12,7 +12,17 @@ use crate::layer::ForwardContext;
 use crate::layers::ops;
 use crate::weight_map::{DenseWeight, QuantizedWeight};
 
+static DFLASH_FFN_FAST_PATH_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub struct DenseFfnWeights {
+    pub gate_proj: QuantizedWeight,
+    pub up_proj: QuantizedWeight,
+    pub down_proj: QuantizedWeight,
+    pub transposed: Option<DenseFfnWeightsTransposed>,
+}
+
+pub struct DenseFfnWeightsTransposed {
     pub gate_proj: QuantizedWeight,
     pub up_proj: QuantizedWeight,
     pub down_proj: QuantizedWeight,
@@ -48,6 +58,7 @@ pub struct DenseFfnLayer {
     w4a16_gemv_batch2: KernelHandle,
     w4a16_gemv_batch3: KernelHandle,
     w4a16_gemm: KernelHandle,
+    w4a16_gemm_t: KernelHandle,
     /// SiLU(gate)*up or GELU(gate)*up depending on activation.
     act_mul: KernelHandle,
     /// BF16 dense MLP weights — when `Some`, all forward paths use the
@@ -95,6 +106,7 @@ impl DenseFfnLayer {
             w4a16_gemv_batch2: gpu.kernel("w4a16_gemv", "w4a16_gemv_batch2")?,
             w4a16_gemv_batch3: gpu.kernel("w4a16_gemv", "w4a16_gemv_batch3")?,
             w4a16_gemm: gpu.kernel("w4a16", "w4a16_gemm")?,
+            w4a16_gemm_t: super::try_kernel(gpu, "w4a16", "w4a16_gemm_t"),
             act_mul,
             bf16_weights: None,
             dense_gemv_bf16_k,
@@ -392,31 +404,76 @@ impl DenseFfnLayer {
             return Ok(());
         }
 
-        // gate_proj GEMM: [M, H] → [M, inter]
-        ops::w4a16_gemm(
-            ctx.gpu,
-            self.w4a16_gemm,
-            input,
-            &self.weights.gate_proj,
-            gate_out,
-            m,
-            inter,
-            h,
-            stream,
-        )?;
+        let use_transposed =
+            self.w4a16_gemm_t.0 != 0 && self.weights.transposed.is_some();
+        if use_transposed
+            && m <= 32
+            && std::env::var("ATLAS_DFLASH_DRAFT_CAP").ok().as_deref() == Some("16")
+            && !DFLASH_FFN_FAST_PATH_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let dflash_fast_k = std::env::var("ATLAS_DFLASH_DRAFT_CAP")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(m);
+            tracing::info!(
+                "DFlash fast K={} FFN/GEMM path active: w4a16_gemm_t N128 \
+                 transposed dense FFN (matrix_rows={}, hidden={}, intermediate={})",
+                dflash_fast_k,
+                m,
+                h,
+                inter,
+            );
+        }
+        if let (true, Some(weights_t)) = (use_transposed, self.weights.transposed.as_ref()) {
+            ops::w4a16_gemm_n128(
+                ctx.gpu,
+                self.w4a16_gemm_t,
+                input,
+                &weights_t.gate_proj,
+                gate_out,
+                m,
+                inter,
+                h,
+                stream,
+            )?;
+            ops::w4a16_gemm_n128(
+                ctx.gpu,
+                self.w4a16_gemm_t,
+                input,
+                &weights_t.up_proj,
+                up_out,
+                m,
+                inter,
+                h,
+                stream,
+            )?;
+        } else {
+            // gate_proj GEMM: [M, H] → [M, inter]
+            ops::w4a16_gemm(
+                ctx.gpu,
+                self.w4a16_gemm,
+                input,
+                &self.weights.gate_proj,
+                gate_out,
+                m,
+                inter,
+                h,
+                stream,
+            )?;
 
-        // up_proj GEMM: [M, H] → [M, inter]
-        ops::w4a16_gemm(
-            ctx.gpu,
-            self.w4a16_gemm,
-            input,
-            &self.weights.up_proj,
-            up_out,
-            m,
-            inter,
-            h,
-            stream,
-        )?;
+            // up_proj GEMM: [M, H] → [M, inter]
+            ops::w4a16_gemm(
+                ctx.gpu,
+                self.w4a16_gemm,
+                input,
+                &self.weights.up_proj,
+                up_out,
+                m,
+                inter,
+                h,
+                stream,
+            )?;
+        }
 
         // activation(gate) * up for all M tokens (SiLU or GELU)
         ops::silu_mul(
@@ -431,17 +488,31 @@ impl DenseFfnLayer {
 
         // down_proj GEMM: [M, inter] → [M, H]
         let output = ctx.buffers.moe_output();
-        ops::w4a16_gemm(
-            ctx.gpu,
-            self.w4a16_gemm,
-            gate_out,
-            &self.weights.down_proj,
-            output,
-            m,
-            h,
-            inter,
-            stream,
-        )?;
+        if let (true, Some(weights_t)) = (use_transposed, self.weights.transposed.as_ref()) {
+            ops::w4a16_gemm_n128(
+                ctx.gpu,
+                self.w4a16_gemm_t,
+                gate_out,
+                &weights_t.down_proj,
+                output,
+                m,
+                h,
+                inter,
+                stream,
+            )?;
+        } else {
+            ops::w4a16_gemm(
+                ctx.gpu,
+                self.w4a16_gemm,
+                gate_out,
+                &self.weights.down_proj,
+                output,
+                m,
+                h,
+                inter,
+                stream,
+            )?;
+        }
 
         Ok(())
     }
